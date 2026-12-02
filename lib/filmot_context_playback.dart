@@ -22,6 +22,13 @@ const kFilmotContextPlaybackJs = r'''
   var position = -1, played = 0, lastSignature = '', stableSignature = '', lastCaptionNode = null;
   var loadingSince = 0, seekSince = 0, lastSeekAt = 0, seekConfirmed = false;
   var internalClick = false;
+  var originalAdvance = typeof window.playNextVideo === 'function' ? window.playNextVideo : null;
+  function controlledAdvance() {
+    // Filmot's own end/countdown callbacks must not race the context clip.
+    // A real user click stops this session before the normal handler runs.
+    if (!active || internalClick) return originalAdvance.apply(this, arguments);
+  }
+  if (originalAdvance) window.playNextVideo = controlledAdvance;
   function report(state, message) {
     try { FilmotBridge.postMessage(JSON.stringify({
       action: 'contextPlayback', session: options.session, state: state,
@@ -72,6 +79,7 @@ const kFilmotContextPlaybackJs = r'''
     if (!active) return;
     active = false;
     clearTimeout(timer);
+    if (window.playNextVideo === controlledAdvance) window.playNextVideo = originalAdvance;
     var current = identity();
     if (pause !== false && current && current.id === videoId && current.frame === frame) command('pauseVideo');
     window.removeEventListener('message', onMessage);
@@ -85,7 +93,7 @@ const kFilmotContextPlaybackJs = r'''
   }
   function onUnload() { stop('stopped', '', false); }
   function onManualClick(event) {
-    if (!internalClick && event.target.closest && event.target.closest(
+    if (event.isTrusted && !internalClick && event.target.closest && event.target.closest(
       '[id^="vcard_"], #nextVideoButton, #prevVideoButton, a[href*="jtt"], [onclick*="jtt"]')) {
       stop('stopped', '', false);
     }
@@ -245,6 +253,7 @@ const kFilmotContextPlaybackJs = r'''
   }
   function playTick() {
     if (!active) return;
+    if (results[position].card && !visible(results[position].card)) { next(); return; }
     var current = identity();
     if (!current || current.id !== videoId || current.frame !== frame) { stop('stopped', '', false); return; }
     try { if (typeof window.stopDownTimer === 'function') window.stopDownTimer(); } catch (_) {}
@@ -261,7 +270,10 @@ const kFilmotContextPlaybackJs = r'''
         seekConfirmed = true;
       } else {
         if (Date.now() - seekSince > 20000) { stop('error', 'Video did not start at the context timestamp. Tap Play in the video and try again.'); return; }
-        if (Date.now() - lastSeekAt > 600) {
+        // A ready YT.Player accepts the request once. Reloading it while it
+        // buffers can keep resetting startup on a slow connection. Only
+        // retry an iframe transport that has not delivered any time sample.
+        if (!lastSeekAt || (!p && observedTime === null && Date.now() - lastSeekAt > 1500)) {
           lastSeekAt = Date.now();
           if (!p && frame.contentWindow) {
             frame.contentWindow.postMessage(JSON.stringify({event: 'listening', id: 'cupitor-context', channel: 'widget'}), frameOrigin);

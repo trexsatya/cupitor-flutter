@@ -115,7 +115,10 @@ test('plays timestamp-bounded context in sequence, waits for fresh captions, and
   await page.evaluate(() => { window.currentTime = 20.99; });
   await page.waitForTimeout(150);
   assert.equal(await page.evaluate(() => window.selectedId), firstId);
-  await page.evaluate(() => { window.currentTime = 21; });
+  await page.evaluate(() => {
+    window.currentTime = 21;
+    window.playNextVideo(0, 1); // Filmot also tries to advance when a video ends.
+  });
   await page.waitForFunction(id => window.selectedId === id, secondId);
   await page.waitForTimeout(200);
   assert.equal(await page.evaluate(id => window.calls.some(c => c[0] === 'play' && c[1] === id), secondId), false);
@@ -141,6 +144,8 @@ test('zero context plays only the match, and Stop prevents automatic advancement
   assert.equal(await page.evaluate(() => window.selectedId), firstId);
   assert.equal(await page.evaluate(() => window.playerState), 2);
   assert.equal((await reports(page)).at(-1).state, 'stopped');
+  await page.evaluate(() => window.playNextVideo(0, 1));
+  assert.equal(await page.evaluate(() => window.selectedId), secondId, 'Stop restores normal Filmot navigation');
 }));
 
 test('accepts newly loaded but identical captions in another video', () => fixture({second: firstLines}, async page => {
