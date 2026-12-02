@@ -30,6 +30,7 @@ import 'recording_urls.dart';
 import 'study_call_history_bridge.dart';
 import 'caption_capture.dart';
 import 'filmot_capture.dart';
+import 'filmot_context_playback.dart';
 import 'video_note.dart';
 import 'lookup_video_hold.dart';
 import 'page_loading.dart';
@@ -564,6 +565,11 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   Set<String> _filmotChannelBlacklist = {};
   // When true, blacklist is suppressed in-session only — not persisted.
   bool _filmotBlacklistDisabled = false;
+  int _filmotContextBefore = 2;
+  int _filmotContextAfter = 2;
+  int _nextFilmotPlaybackSession = 0;
+  final _filmotPlaybackSessions = <String, int>{};
+  final _filmotPlaybackStatus = <String, ValueNotifier<String?>>{};
   // Persisted list of saved videos. Each entry: {url, title, channel, savedAt}.
   List<Map<String, String>> _savedVideos = [];
   // Channels observed on the currently-loaded filmot page (in-memory only).
@@ -667,6 +673,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     }
     _dialog2ErrorNotifiers.clear();
     _dialog2Urls.clear();
+    _filmotPlaybackSessions.clear();
+    for (final status in _filmotPlaybackStatus.values) { status.dispose(); }
+    _filmotPlaybackStatus.clear();
     _minimizedDialog2s.clear();
     _everMinimizedDialog2s.clear(); // Clean up tracking state
     _floatingChipsEntry?.remove();
@@ -902,6 +911,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       _aiPromptTemplate =
           prefs.getString('aiPromptTemplate') ?? kDefaultAiPromptTemplate;
       _filmotChannelBlacklist = (prefs.getStringList('filmotChannelBlacklist') ?? []).toSet();
+      _filmotContextBefore = (prefs.getInt('filmotContextBefore') ?? 2).clamp(0, 15);
+      _filmotContextAfter = (prefs.getInt('filmotContextAfter') ?? 2).clamp(0, 15);
       final savedJson = prefs.getString('savedVideos');
       if (savedJson != null) {
         try {
@@ -5674,9 +5685,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           }
           return NavigationDecision.navigate;
         },
-        onPageStarted: (_) {
+        onPageStarted: (startedUrl) {
           errorNotifier.value = null;
           _injectYouTubeAdBlocker(dialog2Controller);
+          _clearFilmotPlayback(dialogIdForBridge);
         },
         onWebResourceError: (error) {
           if (error.isForMainFrame == true) {
@@ -5799,6 +5811,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         _dialog2Urls.remove(dialogId);
         _everMinimizedDialog2s.remove(dialogId); // Clean up tracking state
         _filmotChannelsSeen.remove(dialogId);
+        _clearFilmotPlayback(dialogId, dispose: true);
         _chipPositions.remove(dialogId);
         _dialog2ScaffoldKeys.remove(dialogId);
       }
@@ -5923,6 +5936,21 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                   ),
                 ],
                 if (isFilmotUrl(url)) ...[
+                  ValueListenableBuilder<String?>(
+                    valueListenable: _filmotPlaybackStatus.putIfAbsent(
+                      dialogId, () => ValueNotifier<String?>(null),
+                    ),
+                    builder: (_, status, __) => IconButton(
+                      tooltip: status == null
+                          ? 'Play results with context'
+                          : 'Stop: $status',
+                      icon: Icon(status == null ? Icons.play_circle : Icons.stop_circle,
+                          size: 20, color: Theme.of(ctx).colorScheme.primary),
+                      onPressed: () => status == null
+                          ? _showFilmotContextPlayback(ctx, dialogId, controller)
+                          : _stopFilmotContextPlayback(dialogId, controller),
+                    ),
+                  ),
                   IconButton(
                     tooltip: 'Capture subtitle (with context, translate, send to lookup)',
                     icon: Icon(Icons.subtitles, size: 20),
@@ -6115,6 +6143,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _minimizedDialog2s.remove(dialogId);
     _everMinimizedDialog2s.remove(dialogId);
     _filmotChannelsSeen.remove(dialogId);
+    _clearFilmotPlayback(dialogId, dispose: true);
     _dialog2ScaffoldKeys.remove(dialogId);
     if (mounted) setState(() {});
     _bumpMinimizedVersion();
@@ -6138,6 +6167,83 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   // ---------- Filmot helpers ----------
+
+  Future<void> _saveFilmotContext(int before, int after) async {
+    _filmotContextBefore = before;
+    _filmotContextAfter = after;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('filmotContextBefore', _filmotContextBefore);
+    await prefs.setInt('filmotContextAfter', _filmotContextAfter);
+  }
+
+  void _clearFilmotPlayback(String dialogId, {bool dispose = false}) {
+    _filmotPlaybackSessions.remove(dialogId);
+    final status = _filmotPlaybackStatus[dialogId];
+    if (dispose) {
+      _filmotPlaybackStatus.remove(dialogId)?.dispose();
+    } else {
+      status?.value = null;
+    }
+  }
+
+  Future<void> _stopFilmotContextPlayback(String dialogId, WebViewController controller) async {
+    _clearFilmotPlayback(dialogId);
+    try {
+      await controller.runJavaScript(filmotLookupJavaScript(
+        'window.__cupitorFilmotContextPlayback?.stop()',
+      ));
+    } catch (_) {}
+  }
+
+  Future<void> _showFilmotContextPlayback(BuildContext ctx, String dialogId, WebViewController controller) async {
+    var before = _filmotContextBefore;
+    var after = _filmotContextAfter;
+    final play = await showDialog<bool>(
+      context: ctx,
+      builder: (dctx) => StatefulBuilder(builder: (_, update) => AlertDialog(
+        title: const Text('Play with context'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Play each result from the selected video onward, including the lines around its match.'),
+            const SizedBox(height: 16),
+            Row(children: [
+              const Expanded(child: Text('Lines before')),
+              _lineCountPicker(value: before, onChanged: (v) => update(() => before = v)),
+            ]),
+            Row(children: [
+              const Expanded(child: Text('Lines after')),
+              _lineCountPicker(value: after, onChanged: (v) => update(() => after = v)),
+            ]),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Cancel')),
+          FilledButton.icon(onPressed: () => Navigator.pop(dctx, true),
+              icon: const Icon(Icons.play_arrow), label: const Text('Play')),
+        ],
+      )),
+    );
+    if (play != true || !ctx.mounted || !_dialog2Controllers.containsKey(dialogId)) return;
+    unawaited(_saveFilmotContext(before, after));
+    final session = ++_nextFilmotPlaybackSession;
+    _filmotPlaybackSessions[dialogId] = session;
+    _filmotPlaybackStatus[dialogId]?.value = 'Loading captions…';
+    try {
+      final capture = await _filmotScripts.load(FilmotScript.capture);
+      if (_filmotPlaybackSessions[dialogId] != session) return;
+      final reply = decodeFilmotReply(await controller.runJavaScriptReturningResult(
+        filmotContextPlaybackJavaScript(captureScript: capture, session: session, before: before, after: after),
+      ).timeout(const Duration(seconds: 5)));
+      if (reply?['outsideFilmot'] == true) throw StateError('Open a Filmot search result first.');
+      if (reply == null) throw StateError('The Filmot player did not respond.');
+    } catch (error) {
+      if (_filmotPlaybackSessions[dialogId] != session) return;
+      _clearFilmotPlayback(dialogId);
+      _showDialog2SnackBar(dialogId, 'Could not play with context: $error');
+    }
+  }
 
   static const _androidBrowserChannel = MethodChannel('cupitor/browser');
 
@@ -6531,7 +6637,17 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     Map<String, dynamic> msg;
     try { msg = jsonDecode(message) as Map<String, dynamic>; } catch (_) { return; }
     final action = msg['action']?.toString();
-    if (action == 'channelsSeen') {
+    if (action == 'contextPlayback') {
+      if (msg['session'] is! int || _filmotPlaybackSessions[dialogId] != msg['session']) return;
+      final state = msg['state'];
+      final message = msg['message']?.toString() ?? '';
+      if (state == 'loading' || state == 'playing') {
+        _filmotPlaybackStatus[dialogId]?.value = message;
+      } else {
+        _clearFilmotPlayback(dialogId);
+        if (message.isNotEmpty) _showDialog2SnackBar(dialogId, message);
+      }
+    } else if (action == 'channelsSeen') {
       final list = (msg['channels'] as List?)?.map((e) => e.toString()).toSet() ?? <String>{};
       _filmotChannelsSeen[dialogId] = list;
     } else if (action == 'resolveVideos') {
@@ -7871,8 +7987,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     // via the picker below.
     int currentMatchIdx = matchIdx;
     String currentMatchReason = matchReason;
-    int before = 2;
-    int after = 2;
+    int before = _filmotContextBefore;
+    int after = _filmotContextAfter;
     // Parallel to the captured-range slice. Empty list = not translated yet.
     List<String> translation = const [];
     String? translatedLanguage;
@@ -8007,12 +8123,18 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                     const SizedBox(height: 8),
                     Row(children: [
                       const SizedBox(width: 110, child: Text('Lines Before')),
-                      _lineCountPicker(value: before, onChanged: (v) => setStateDialog(() => before = v)),
+                      _lineCountPicker(value: before, onChanged: (v) {
+                        setStateDialog(() => before = v);
+                        unawaited(_saveFilmotContext(before, after));
+                      }),
                     ]),
                     const SizedBox(height: 8),
                     Row(children: [
                       const SizedBox(width: 110, child: Text('Lines After')),
-                      _lineCountPicker(value: after, onChanged: (v) => setStateDialog(() => after = v)),
+                      _lineCountPicker(value: after, onChanged: (v) {
+                        setStateDialog(() => after = v);
+                        unawaited(_saveFilmotContext(before, after));
+                      }),
                     ]),
                     const Divider(),
                     Text('Captured (${end - start + 1} lines)', style: Theme.of(dctx2).textTheme.titleSmall),
