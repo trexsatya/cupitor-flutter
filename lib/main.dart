@@ -30,6 +30,7 @@ import 'recording_urls.dart';
 import 'study_call_history_bridge.dart';
 import 'caption_capture.dart';
 import 'filmot_capture.dart';
+import 'filmot_autoplay.dart';
 import 'video_note.dart';
 import 'lookup_video_hold.dart';
 import 'page_loading.dart';
@@ -564,6 +565,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   Set<String> _filmotChannelBlacklist = {};
   // When true, blacklist is suppressed in-session only — not persisted.
   bool _filmotBlacklistDisabled = false;
+  final _filmotAutoplayEnabled = ValueNotifier<bool>(true);
   // Persisted list of saved videos. Each entry: {url, title, channel, savedAt}.
   List<Map<String, String>> _savedVideos = [];
   // Channels observed on the currently-loaded filmot page (in-memory only).
@@ -667,6 +669,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     }
     _dialog2ErrorNotifiers.clear();
     _dialog2Urls.clear();
+    _filmotAutoplayEnabled.dispose();
     _minimizedDialog2s.clear();
     _everMinimizedDialog2s.clear(); // Clean up tracking state
     _floatingChipsEntry?.remove();
@@ -902,6 +905,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       _aiPromptTemplate =
           prefs.getString('aiPromptTemplate') ?? kDefaultAiPromptTemplate;
       _filmotChannelBlacklist = (prefs.getStringList('filmotChannelBlacklist') ?? []).toSet();
+      _filmotAutoplayEnabled.value = prefs.getBool('filmotAutoplayEnabled') ?? true;
       final savedJson = prefs.getString('savedVideos');
       if (savedJson != null) {
         try {
@@ -5674,9 +5678,12 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           }
           return NavigationDecision.navigate;
         },
-        onPageStarted: (_) {
+        onPageStarted: (startedUrl) {
           errorNotifier.value = null;
           _injectYouTubeAdBlocker(dialog2Controller);
+          if (isFilmotUrl(startedUrl)) {
+            unawaited(_pushFilmotAutoplay(dialog2Controller));
+          }
         },
         onWebResourceError: (error) {
           if (error.isForMainFrame == true) {
@@ -5692,6 +5699,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           dialog2Controller.runJavaScript(_autoUnmuteYouTubeJs);
           _injectScrollDiag(dialog2Controller, 'dialog2:$dialogIdForBridge');
           if (isFilmotUrl(finishedUrl)) {
+            unawaited(_pushFilmotAutoplay(dialog2Controller));
             unawaited(_injectFilmotHelper(dialog2Controller));
           }
           if (_isWiktionaryUrl(finishedUrl)) {
@@ -5923,6 +5931,19 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                   ),
                 ],
                 if (isFilmotUrl(url)) ...[
+                  ValueListenableBuilder<bool>(
+                    valueListenable: _filmotAutoplayEnabled,
+                    builder: (_, enabled, __) => IconButton(
+                      tooltip: enabled
+                          ? 'Autoplay ON — disable video previews on hover'
+                          : 'Autoplay OFF — enable video previews on hover',
+                      isSelected: enabled,
+                      icon: const Icon(Icons.play_disabled, size: 20),
+                      selectedIcon: Icon(Icons.play_circle, size: 20,
+                          color: Theme.of(ctx).colorScheme.primary),
+                      onPressed: () => _setFilmotAutoplay(!enabled),
+                    ),
+                  ),
                   IconButton(
                     tooltip: 'Capture subtitle (with context, translate, send to lookup)',
                     icon: Icon(Icons.subtitles, size: 20),
@@ -6138,6 +6159,29 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   // ---------- Filmot helpers ----------
+
+  Future<void> _pushFilmotAutoplay(WebViewController controller) async {
+    try {
+      await controller.runJavaScript(
+        filmotAutoplayJavaScript(_filmotAutoplayEnabled.value),
+      );
+    } catch (error) {
+      debugPrint('Could not update Filmot autoplay: $error');
+    }
+  }
+
+  Future<void> _setFilmotAutoplay(bool enabled) async {
+    if (_filmotAutoplayEnabled.value == enabled) return;
+    _filmotAutoplayEnabled.value = enabled;
+    // Include minimized dialogs; their headers also listen to this notifier.
+    for (final entry in _dialog2Controllers.entries) {
+      if (isFilmotUrl(_dialog2Urls[entry.key])) {
+        unawaited(_pushFilmotAutoplay(entry.value));
+      }
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('filmotAutoplayEnabled', _filmotAutoplayEnabled.value);
+  }
 
   static const _androidBrowserChannel = MethodChannel('cupitor/browser');
 
@@ -6531,7 +6575,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     Map<String, dynamic> msg;
     try { msg = jsonDecode(message) as Map<String, dynamic>; } catch (_) { return; }
     final action = msg['action']?.toString();
-    if (action == 'channelsSeen') {
+    if (action == 'autoplayChanged' && msg['enabled'] is bool) {
+      unawaited(_setFilmotAutoplay(msg['enabled'] as bool));
+    } else if (action == 'channelsSeen') {
       final list = (msg['channels'] as List?)?.map((e) => e.toString()).toSet() ?? <String>{};
       _filmotChannelsSeen[dialogId] = list;
     } else if (action == 'resolveVideos') {
