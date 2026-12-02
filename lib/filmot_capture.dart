@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 enum FilmotScript {
   capture('filmot-capture.js'),
+  contextPlayback('filmot-context-playback.js'),
   annotator('filmot-annotator.js'),
   saveVideo('filmot-save-video.js');
 

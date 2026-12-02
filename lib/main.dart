@@ -6231,10 +6231,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _filmotPlaybackSessions[dialogId] = session;
     _filmotPlaybackStatus[dialogId]?.value = 'Loading captions…';
     try {
-      final capture = await _filmotScripts.load(FilmotScript.capture);
+      final scripts = await Future.wait([
+        _filmotScripts.load(FilmotScript.capture),
+        _filmotScripts.load(FilmotScript.contextPlayback),
+      ]);
       if (_filmotPlaybackSessions[dialogId] != session) return;
       final reply = decodeFilmotReply(await controller.runJavaScriptReturningResult(
-        filmotContextPlaybackJavaScript(captureScript: capture, session: session, before: before, after: after),
+        filmotContextPlaybackJavaScript(captureScript: scripts[0], playbackScript: scripts[1], session: session, before: before, after: after),
       ).timeout(const Duration(seconds: 5)));
       if (reply?['outsideFilmot'] == true) throw StateError('Open a Filmot search result first.');
       if (reply == null) throw StateError('The Filmot player did not respond.');
