@@ -21,7 +21,7 @@ const secondLines = [
   {i: 0, ts: 1, t: 'Second introduction'}, {i: 1, ts: 8, t: 'hello second'},
   {i: 2, ts: 12, t: 'Second context'}, {i: 3, ts: 25, t: 'Second ending'},
 ];
-function html({api = true, lines = firstLines, second = secondLines, start = 10, delay = 300} = {}) {
+function html({api = true, lines = firstLines, second = secondLines, start = 10, delay = 300, asyncAdvance = false} = {}) {
   return `<!doctype html>
     <div id="vcard_${firstId}" class="vcard0"><a id="vlink0"><img id="thumb0"><span>First video</span></a></div>
     <div id="vcard_blocked0000" class="vcard1 d-none" style="display:none">Blacklisted</div>
@@ -48,6 +48,12 @@ function html({api = true, lines = firstLines, second = secondLines, start = 10,
       };
       window.renderCaptions(selectedId);
       window.playNextVideo = (index, step) => {
+        if (${asyncAdvance} && !window.advanceReady) {
+          window.advanceReady = true;
+          setTimeout(() => window.playNextVideo(index, step), 80);
+          return;
+        }
+        window.advanceReady = false;
         const id = index + step === 0 ? '${firstId}' : '${secondId}';
         window.calls.push(['select', id]); window.selectedId = id;
         document.getElementById('player').src = 'https://www.youtube.com/embed/' + id + '?enablejsapi=1&start=' + (id === '${firstId}' ? ${start} : 8);
@@ -79,11 +85,54 @@ const iframeHtml = `<!doctype html><script>
     if (data.func === 'loadVideoById') { window.mediaTime = data.args[0].startSeconds; window.send({currentTime: mediaTime, playerState: 1}); }
   });
 </script>`;
+// Real media-clock coverage: generate a small silent WAV without a fixture
+// download or ffmpeg dependency. Its cross-origin player uses the same API
+// command/event transport, while HTMLMediaElement advances time by itself.
+const silentWav = Buffer.alloc(44 + 8000 * 30 * 2);
+silentWav.write('RIFF', 0); silentWav.writeUInt32LE(silentWav.length - 8, 4);
+silentWav.write('WAVEfmt ', 8); silentWav.writeUInt32LE(16, 16);
+silentWav.writeUInt16LE(1, 20); silentWav.writeUInt16LE(1, 22);
+silentWav.writeUInt32LE(8000, 24); silentWav.writeUInt32LE(16000, 28);
+silentWav.writeUInt16LE(2, 32); silentWav.writeUInt16LE(16, 34);
+silentWav.write('data', 36); silentWav.writeUInt32LE(silentWav.length - 44, 40);
+const mediaIframeHtml = `<!doctype html><audio id="media" muted preload="auto" src="/context-test.wav"></audio><script>
+  const media = document.getElementById('media');
+  media.muted = true;
+  let end = null, loading = 0;
+  function post(event, info) { parent.postMessage(JSON.stringify({event, info}), 'https://filmot.com'); }
+  window.addEventListener('message', async event => {
+    let data; try { data = JSON.parse(event.data); } catch (_) { return; }
+    if (data.event !== 'command') return;
+    if (data.func === 'pauseVideo') media.pause();
+    if (data.func !== 'loadVideoById') return;
+    const request = ++loading, bounds = data.args[0];
+    if (!media.readyState) await new Promise(resolve => media.addEventListener('loadedmetadata', resolve, {once:true}));
+    if (request !== loading) return;
+    end = bounds.endSeconds;
+    media.currentTime = bounds.startSeconds;
+    media.playbackRate = 16;
+    await media.play();
+    post('infoDelivery', {currentTime: media.currentTime, playerState: 1});
+  });
+  setInterval(() => {
+    if (media.paused) return;
+    if (end !== null && media.currentTime >= end) {
+      const actualTime = media.currentTime;
+      media.pause(); end = null;
+      post('mediaEnded', {id: location.pathname.split('/').pop(), actualTime});
+      // Reproduce the terminal event with a reset clock, without manually
+      // advancing any timestamp in the parent test.
+      post('infoDelivery', {currentTime: 0, playerState: 0});
+      post('onStateChange', 0);
+    } else post('infoDelivery', {currentTime: media.currentTime, playerState: 1});
+  }, 30);
+</script>`;
 let browser;
 before(async () => {
   browser = await chromium.launch({
     executablePath: process.env.CUPITOR_CHROME_PATH || process.env.CHROME_BIN || '/usr/bin/google-chrome',
-    headless: true, args: ['--no-sandbox'],
+    // Match the Android WebView's setMediaPlaybackRequiresUserGesture(false).
+    headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'],
   });
 });
 after(async () => { await browser?.close(); });
@@ -146,6 +195,53 @@ test('zero context plays only the match, and Stop prevents automatic advancement
   assert.equal((await reports(page)).at(-1).state, 'stopped');
   await page.evaluate(() => window.playNextVideo(0, 1));
   assert.equal(await page.evaluate(() => window.selectedId), secondId, 'Stop restores normal Filmot navigation');
+}));
+
+test('advances after an ended event even when YouTube resets its reported time', () => fixture({}, async page => {
+  await start(page);
+  await waitForPlay(page, firstId);
+  await page.waitForTimeout(160);
+  await page.evaluate(() => { window.currentTime = 0; window.playerState = 0; });
+  await page.waitForFunction(id => window.calls.some(c => c[0] === 'play' && c[1] === id), secondId, {timeout: 2000});
+}));
+
+test('allows Filmot to finish an asynchronous next-video transition', () => fixture({asyncAdvance: true}, async page => {
+  await start(page);
+  await waitForPlay(page, firstId);
+  await page.waitForTimeout(160);
+  await page.evaluate(() => { window.currentTime = 21; });
+  await page.waitForFunction(id => window.calls.some(c => c[0] === 'play' && c[1] === id), secondId, {timeout: 2000});
+}));
+
+test('recovers when Filmot\'s next button leaves the previous video selected', () => fixture({}, async page => {
+  await page.evaluate(() => { document.getElementById('nextVideoButton').onclick = () => {}; });
+  await start(page);
+  await waitForPlay(page, firstId);
+  await page.waitForTimeout(160);
+  await page.evaluate(() => { window.currentTime = 21; });
+  await page.waitForFunction(id => window.calls.some(c => c[0] === 'play' && c[1] === id), secondId, {timeout: 3000});
+}));
+
+test('advances when a short bounded clip starts and ends between polling ticks', () => fixture({}, async page => {
+  await page.evaluate(() => {
+    window.stateListeners = new Set();
+    window.player.addEventListener = (name, callback) => {
+      if (typeof callback !== 'string') throw new TypeError('The YouTube API requires a global callback name');
+      if (name === 'onStateChange') window.stateListeners.add(callback);
+    };
+    window.player.removeEventListener = (_, callback) => window.stateListeners.delete(callback);
+    const load = window.player.loadVideoById;
+    window.player.loadVideoById = bounds => {
+      load(bounds);
+      window.stateListeners.forEach(callback => window[callback]({data: 1}));
+      window.currentTime = 0; window.playerState = 0;
+      window.stateListeners.forEach(callback => window[callback]({data: 0}));
+    };
+  });
+  await start(page);
+  await page.waitForFunction(() => window.messages.some(m => m.state === 'done'), null, {timeout: 2500});
+  assert.equal(await page.evaluate(() => window.stateListeners.size), 0, 'the final player listener is removed');
+  assert.equal(await page.evaluate(() => Object.keys(window).filter(key => key.startsWith('__cupitorFilmotContextState_')).length), 0);
 }));
 
 test('accepts newly loaded but identical captions in another video', () => fixture({second: firstLines}, async page => {
@@ -252,3 +348,38 @@ test('controls a real cross-origin embed through timestamp messages and rejects 
   await frame.evaluate(() => window.send({currentTime: 21, playerState: 1}));
   await page.waitForFunction(id => window.selectedId === id, secondId);
 }));
+
+test('automatically plays two real media clips to completion through the iframe bridge', async () => {
+  const page = await browser.newPage();
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  try {
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.pathname === '/context-test.wav') return route.fulfill({contentType:'audio/wav', body:silentWav});
+      return route.fulfill({contentType:'text/html', body:url.hostname === 'www.youtube.com'
+        ? mediaIframeHtml : html({api:false, asyncAdvance:true})});
+    });
+    await page.goto('https://filmot.com/search/hello/1');
+    await page.evaluate(() => {
+      window.mediaClips = [];
+      window.addEventListener('message', event => {
+        let data; try { data = JSON.parse(event.data); } catch (_) { return; }
+        if (data.event === 'mediaEnded') window.mediaClips.push(data.info);
+      });
+    });
+    await start(page);
+    try { await page.waitForFunction(() => window.messages.some(m => m.state === 'done'), null, {timeout:15000}); }
+    catch (error) {
+      console.error(await page.evaluate(() => ({messages:window.messages, calls:window.calls, mediaClips:window.mediaClips})), errors,
+        await Promise.all(page.frames().map(async frame => ({url:frame.url(), media:await frame.evaluate(() => {
+          const media = document.querySelector('audio');
+          return media ? {time:media.currentTime,duration:media.duration,ready:media.readyState,paused:media.paused,error:media.error?.message} : null;
+        }).catch(() => null)}))));
+      throw error;
+    }
+    const clips = await page.evaluate(() => window.mediaClips);
+    assert.deepEqual(clips.map(clip => clip.id), [firstId, secondId]);
+    assert(clips[0].actualTime >= 21 && clips[1].actualTime >= 25);
+  } finally { await page.close(); }
+});

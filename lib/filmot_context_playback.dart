@@ -21,12 +21,15 @@ const kFilmotContextPlaybackJs = r'''
   var videoId = '', range = null, observedTime = null, observedState = null;
   var position = -1, played = 0, lastSignature = '', stableSignature = '', lastCaptionNode = null;
   var loadingSince = 0, seekSince = 0, lastSeekAt = 0, seekConfirmed = false;
+  var phase = 'loading', playbackStarted = false, playbackEnded = false;
+  var listenedPlayer = null, navigationRetried = false;
+  var listenerOwner = null, listenerName = '__cupitorFilmotContextState_' + options.session;
   var internalClick = false;
   var originalAdvance = typeof window.playNextVideo === 'function' ? window.playNextVideo : null;
   function controlledAdvance() {
     // Filmot's own end/countdown callbacks must not race the context clip.
     // A real user click stops this session before the normal handler runs.
-    if (!active || internalClick) return originalAdvance.apply(this, arguments);
+    if (!active || internalClick || phase === 'loading') return originalAdvance.apply(this, arguments);
   }
   if (originalAdvance) window.playNextVideo = controlledAdvance;
   function report(state, message) {
@@ -79,6 +82,7 @@ const kFilmotContextPlaybackJs = r'''
     if (!active) return;
     active = false;
     clearTimeout(timer);
+    detachPlayerState();
     if (window.playNextVideo === controlledAdvance) window.playNextVideo = originalAdvance;
     var current = identity();
     if (pause !== false && current && current.id === videoId && current.frame === frame) command('pauseVideo');
@@ -108,9 +112,43 @@ const kFilmotContextPlaybackJs = r'''
     if (!data || typeof data !== 'object') return;
     if (data.event === 'infoDelivery' && data.info) {
       if (Number.isFinite(data.info.currentTime)) observedTime = data.info.currentTime;
-      if (Number.isFinite(data.info.playerState)) observedState = data.info.playerState;
+      recordPlayerState(data.info.playerState);
     }
-    if (data.event === 'onStateChange' && Number.isFinite(data.info)) observedState = data.info;
+    if (data.event === 'onStateChange') recordPlayerState(data.info);
+  }
+  function recordPlayerState(state) {
+    if (!Number.isFinite(state)) return;
+    observedState = state;
+    if (phase !== 'playing' || !lastSeekAt) return;
+    if (state === 1) playbackStarted = true;
+    // Ended is terminal even if the last time sample is missing or YouTube
+    // resets it to zero. A prior playing event filters stale load-time ends.
+    if (state === 0 && playbackStarted) playbackEnded = true;
+  }
+  function onPlayerState(event) {
+    if (!active || phase !== 'playing') return;
+    var current = identity();
+    if (!current || current.frame !== frame || current.id !== videoId) return;
+    recordPlayerState(typeof event === 'number' ? event : event && event.data);
+  }
+  function detachPlayerState() {
+    var previous = listenedPlayer;
+    listenedPlayer = null;
+    try { if (previous && typeof previous.removeEventListener === 'function') previous.removeEventListener('onStateChange', listenerName); } catch (_) {}
+    try { if (listenerOwner && listenerOwner[listenerName] === onPlayerState) delete listenerOwner[listenerName]; } catch (_) {}
+    listenerOwner = null;
+  }
+  function listenToPlayer(p) {
+    if (!p || p === listenedPlayer || typeof p.addEventListener !== 'function') return;
+    detachPlayerState();
+    // The documented IFrame API accepts a global function name here, not
+    // the callback form used by DOM EventTarget.addEventListener.
+    try {
+      listenerOwner = playerDocument().defaultView;
+      listenerOwner[listenerName] = onPlayerState;
+      p.addEventListener('onStateChange', listenerName);
+      listenedPlayer = p;
+    } catch (_) { detachPlayerState(); }
   }
   function schedule(fn) { if (active) timer = setTimeout(fn, 120); }
   function visible(card) { return !card.hidden && !card.classList.contains('d-none') && getComputedStyle(card).display !== 'none'; }
@@ -170,14 +208,17 @@ const kFilmotContextPlaybackJs = r'''
     if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start) return null;
     return {start: start, end: end};
   }
-  function selectResult(result) {
+  function selectResult(result, direct) {
     internalClick = true;
     try {
+      // Filmot's button owns the current result index and skip rules. Prefer
+      // its actual handler to reconstructing those arguments ourselves.
+      var next = playerDocument().getElementById('nextVideoButton') || document.getElementById('nextVideoButton');
+      if (!direct && position > 0 && next && !next.disabled && !next.classList.contains('d-none')) { next.click(); return true; }
       if (result.index !== null && typeof window.playNextVideo === 'function') {
         window.playNextVideo(result.index - 1, 1);
         return true;
       }
-      var next = document.getElementById('nextVideoButton');
       if (position > 0 && next && !next.classList.contains('d-none')) { next.click(); return true; }
       var thumb = result.card && result.card.querySelector('img[id^="thumb"], [id^="vlink"] img');
       if (thumb) { thumb.click(); return true; }
@@ -186,6 +227,10 @@ const kFilmotContextPlaybackJs = r'''
   }
   function next() {
     if (!active) return;
+    phase = 'loading';
+    detachPlayerState();
+    playbackStarted = playbackEnded = false;
+    navigationRetried = false;
     command('pauseVideo');
     var old = snapshot();
     lastSignature = signature(old);
@@ -241,12 +286,18 @@ const kFilmotContextPlaybackJs = r'''
           }
           observedTime = observedState = null;
           seekConfirmed = false; seekSince = Date.now(); lastSeekAt = 0;
+          phase = 'playing';
+          listenToPlayer(p);
           report('playing', 'Playing result ' + (position + 1) + ' of ' + results.length + ' with context');
           schedule(playTick);
           return;
         }
         stableSignature = key;
       }
+    }
+    if ((!current || current.id !== results[position].id) && !navigationRetried && Date.now() - loadingSince > 1000) {
+      navigationRetried = true;
+      selectResult(results[position], true);
     }
     if (Date.now() - loadingSince > 15000) { next(); return; }
     schedule(waitForCaptions);
@@ -258,10 +309,13 @@ const kFilmotContextPlaybackJs = r'''
     if (!current || current.id !== videoId || current.frame !== frame) { stop('stopped', '', false); return; }
     try { if (typeof window.stopDownTimer === 'function') window.stopDownTimer(); } catch (_) {}
     var p = apiPlayer(), time = observedTime, state = observedState;
+    listenToPlayer(p);
     try {
       if (p && typeof p.getCurrentTime === 'function') time = p.getCurrentTime();
       if (p && typeof p.getPlayerState === 'function') state = p.getPlayerState();
     } catch (_) {}
+    recordPlayerState(state);
+    if (playbackEnded) { played++; next(); return; }
     if (!seekConfirmed) {
       // YouTube may land on the preceding keyframe (about two seconds
       // early). Repeatedly seeking that legitimate position would never let
