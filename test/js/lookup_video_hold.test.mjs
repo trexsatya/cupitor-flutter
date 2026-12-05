@@ -35,15 +35,15 @@ function loadJsdom() {
 }
 const { JSDOM } = loadJsdom();
 
-// The Dart constants, with `$_videosJs` filled in as Dart would.
+// The Dart constants, with `$kPageMediaElementsJs` filled in as Dart would.
 const dart = fs.readFileSync(path.join(ROOT, 'lib/lookup_video_hold.dart'), 'utf8');
 function dartConst(name) {
   const m = dart.match(new RegExp(`const String ${name} = '''([\\s\\S]*?)''';`));
   if (!m) throw new Error(`${name} not found in lookup_video_hold.dart`);
   return m[1];
 }
-const VIDEOS = dartConst('_videosJs');
-const HOLD = dartConst('kHoldVideosForLookupJs').replace('$_videosJs', VIDEOS);
+const VIDEOS = dartConst('kPageMediaElementsJs');
+const HOLD = dartConst('kHoldVideosForLookupJs').replace('$kPageMediaElementsJs', VIDEOS);
 const RELEASE = dartConst('kReleaseVideosAfterLookupJs');
 assert.ok(!HOLD.includes('$') && !RELEASE.includes('$'), 'unfilled Dart interpolation');
 

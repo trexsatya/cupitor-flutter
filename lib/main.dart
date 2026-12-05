@@ -91,6 +91,12 @@ import 'tag_filter.dart';
 import 'tag_settings.dart';
 import 'text_transform.dart';
 import 'language_catalog.dart';
+import 'browser_tab.dart';
+import 'browser_tabs.dart';
+import 'media_owner.dart';
+import 'tab_chip.dart';
+import 'tab_media.dart';
+import 'tab_pages.dart';
 
 /// WorkManager entry point (Android periodic safety net, spec §Delivery:
 /// re-arms the window and sweeps missed fires ~every 30 min even if alarms
@@ -186,26 +192,47 @@ class WebViewExample extends StatefulWidget {
 }
 
 class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObserver {
-  // NOT final: a renderer death makes the live WebView permanently unusable,
-  // and the only recovery is a brand-new controller. See
-  // [_recreateAfterRendererDeath].
-  late WebViewController _controller;
+  /// The main browser's tabs, at most two, and the one showing. Each tab owns
+  /// its page and that page's state (see [BrowserTab]); the per-page fields
+  /// below read and write the SHOWN tab's.
+  final List<BrowserTab> _tabs = [BrowserTab(id: 1)];
+  late BrowserTab _activeTab = _tabs.first;
 
-  /// Rebuilds [_controller] from scratch against [initialUrl].
+  /// The tab that isn't showing, when there are two.
+  BrowserTab? get _otherTab {
+    for (final tab in _tabs) {
+      if (!identical(tab, _activeTab)) return tab;
+    }
+    return null;
+  }
+
+  /// Whether the browser is the top screen, with no dialog, sheet or other
+  /// screen over it. The tab chip shows only then, so a tab never switches
+  /// out of sight.
+  final ValueNotifier<bool> _browserOnTop = ValueNotifier(true);
+
+  /// Pending save of the tab list; see [_saveTabsSoon].
+  Timer? _saveTabsTimer;
+
+  /// The shown tab's page. A renderer death makes a live WebView permanently
+  /// unusable, and the only recovery is a brand-new controller. See
+  /// [_recreateAfterRendererDeath].
+  WebViewController get _controller => _activeTab.controller!;
+
+  /// Builds [tab]'s controller from scratch and loads [initialUrl] in it.
   ///
   /// Held as a closure rather than extracted into a method because the
   /// construction cascade closes over a dozen locals from the SharedPreferences
   /// block that creates it; capturing it in place keeps that wiring in one
   /// piece and out of the class surface.
-  void Function(String initialUrl)? _rebuildMainController;
+  void Function(BrowserTab tab, String initialUrl)? _buildTabController;
 
-  /// Last URL that actually finished loading in the main WebView.
+  /// Last URL that actually finished loading in the shown tab.
   ///
   /// Needed because [_urlController] holds whatever the user may be halfway
   /// through TYPING, and a rebuild has to navigate somewhere loadable.
-  String? _lastLoadedUrl;
+  String? get _lastLoadedUrl => _activeTab.lastLoadedUrl;
   final _liveSearchHistory = LiveSearchHistoryRecorder(HistoryStore.record);
-  String? _historyPageUrl;
   WebViewController? dialogController;
   late final DialogAppLifecycleBridge _dialogAppLifecycle;
   late final _toolsTimer = ToolsTimer(onFinish: () {
@@ -335,8 +362,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   // (kInPageFullscreenJs). Android: the WebView's fullscreen view is drawn
   // here instead of on a route of its own.
   bool _macPageFullscreen = false;
-  Widget? _androidFullscreenView;
-  OnHideCustomWidgetCallback? _hideAndroidFullscreen;
+  Widget? get _androidFullscreenView => _activeTab.androidFullscreenView;
+  OnHideCustomWidgetCallback? get _hideAndroidFullscreen =>
+      _activeTab.hideAndroidFullscreen;
   bool get _webFullscreen =>
       _macPageFullscreen || _androidFullscreenView != null;
   bool _videoNoteHasVideo = false;
@@ -361,13 +389,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   Completer<ExtendResult>? _pendingTagExtend;
   bool _tagDbReady = false;
   String? _cachedRemoteSnippet;
-  final Set<String> _handledPdfUrls = {};
-  bool _isTextView = false;
-  bool _isShowingOurHtml = false;
-  bool _isExtractingPdf = false;
-  String? _currentPdfUrl;
-  String? _extractedPdfHtml;
-  String _lastStartedUrl = '';
+  // The shown tab's PDF view.
+  bool get _isTextView => _activeTab.isTextView;
+  set _isTextView(bool v) => _activeTab.isTextView = v;
+  set _isShowingOurHtml(bool v) => _activeTab.isShowingOurHtml = v;
+  bool get _isExtractingPdf => _activeTab.isExtractingPdf;
+  String? get _currentPdfUrl => _activeTab.currentPdfUrl;
+  set _currentPdfUrl(String? v) => _activeTab.currentPdfUrl = v;
+  set _extractedPdfHtml(String? v) => _activeTab.extractedPdfHtml = v;
   bool _isEinkMode = einkMode.value;
   // "Save page HTML…": strip Cupitor's own additions from the saved file.
   // Off by default — the page exactly as it stands is the usual ask.
@@ -384,8 +413,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   static const int _kSnippetLogCap = 500;
   bool _showToolbar = false;
   bool _showAppBar = true;
-  // Drives the toolbar's spinner while the main page loads.
-  final PageLoading _pageLoading = PageLoading();
+  // Drives the toolbar's spinner while the shown tab's page loads.
+  PageLoading get _pageLoading => _activeTab.loading;
   bool get _desktop => Platform.isMacOS || Platform.isWindows || Platform.isLinux;
   bool _showWideBrowserTools = false;
   // Compact windows use the same auto-hiding toolbar as Android.
@@ -407,7 +436,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   int _findSearchGeneration = 0;
   final List<String> _visibleDialog2Ids = [];
   bool _urlBarFocused = false;
-  String _pdfSelectedText = '';
+  String get _pdfSelectedText => _activeTab.pdfSelectedText;
   // The one process-wide recognizer. Reached through SpeechHub so the
   // singleton assumption is expressed in code rather than in a comment.
   stt.SpeechToText get _speech => SpeechHub.speech;
@@ -451,19 +480,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   // what was heard once the user is actually looking at the screen again.
   bool _pendingVoiceResumeDialog = false;
   final TextEditingController _findController = TextEditingController();
-  int? _pendingScrollToPage;
-  int? _pendingPdfPage;
   // Scroll position cache: URL → scrollY or pdfPage (max 50 entries, persisted)
   Map<String, double> _scrollPositions = {};
   static const int _maxScrollEntries = 50;
-  String? _prevPageUrl; // URL of the page we're navigating away from
-  PdfViewerController? _pdfViewerController;
-  double _pdfFitZoom = 0.0;
-  int _pdfZoomLevel = 0;
-  // Tracks Android main-frame navigations to detect the second onNavigationRequest
-  // call that the download listener makes when WebView can't render a response
-  // (e.g. application/pdf). First call = normal navigation; second call = download trigger.
-  final Set<String> _androidPendingUrls = {};
+  PdfViewerController? get _pdfViewerController => _activeTab.pdfViewerController;
+  double get _pdfFitZoom => _activeTab.pdfFitZoom;
+  int get _pdfZoomLevel => _activeTab.pdfZoomLevel;
+  set _pdfZoomLevel(int v) => _activeTab.pdfZoomLevel = v;
   final ValueNotifier<String?> _dialogErrorNotifier = ValueNotifier(null);
   // Fullscreen toggle for dialog1. Notifier (not bare field) so the showDialog
   // route — which lives outside the outer State's setState scope — rebuilds.
@@ -546,6 +569,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   // that needs the mic goes through `_ensureMicPermission` first.
   static const _permsChannel = MethodChannel('cupitor/perms');
   bool _mediaSessionActive = false;
+  /// Which page the headphone and lock-screen keys control.
+  final MediaOwnerTracker _mediaOwner = MediaOwnerTracker();
+  /// The language page is loaded and showing, so it takes the keys as before
+  /// whether or not anything has played.
+  bool _languagePageWantsKeys = false;
+  /// What the language page last reported for the lock screen.
+  ({bool playing, String? title, String? artist})? _languageMedia;
   // Hosts auto-detected by the native ad-blocker that haven't been confirmed yet.
   final List<String> _detectedAdHosts = [];
   bool _adBlockEnabled = true;
@@ -637,6 +667,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _toolsTimer.dispose();
     SpeechHub.release(_speechHubListener);
     _videoNotePoller.dispose();
+    _browserOnTop.dispose();
+    if (_saveTabsTimer != null) _saveTabs();
     HardwareKeyboard.instance.removeHandler(_onFindPageKey);
     HardwareKeyboard.instance.removeHandler(_onDesktopBrowserKey);
     HardwareKeyboard.instance.removeHandler(_onMacFullscreenEscape);
@@ -663,7 +695,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _findController.dispose();
     _dialogErrorNotifier.dispose();
     _snippetLogVersion.dispose();
-    _pageLoading.dispose();
+    for (final tab in _tabs) {
+      tab.dispose();
+    }
     // Clean up all dialog controllers on app dispose
     dialogController = null;
     _dialog1Loaded = false;
@@ -713,6 +747,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.hidden) _liveSearchHistory.flush();
+    // The app may be closed from here without another chance to save.
+    if (state == AppLifecycleState.hidden && _saveTabsTimer != null) _saveTabs();
     if (state == AppLifecycleState.hidden && _nativeRecordingIsSpeakOver) {
       _stopNativeRecordingIfAny();
     }
@@ -827,7 +863,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       _mediaKeysChannel.setMethodCallHandler((call) async {
         if (call.method == 'onKey') {
           final key = (call.arguments as Map?)?['key']?.toString();
-          if (key != null) _dispatchMediaKeyToDialog1(key);
+          if (key != null) _dispatchMediaKey(key);
         }
       });
     }
@@ -879,8 +915,12 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     });
     SharedPreferences.getInstance().then((prefs) {
       _familiarLanguage ??= prefs.getString(_familiarLanguagePref);
-      final savedUrl = prefs.getString('lastUrl') ?? _urlController.text;
-      _urlController.text = savedUrl;
+      // `lastUrl` is the single page saved before there were tabs.
+      final savedTabs = SavedTabs.decode(
+        prefs.getString(kBrowserTabsPref),
+        legacyLastUrl: prefs.getString('lastUrl'),
+        fallbackUrl: 'https://google.com',
+      );
       // Load persisted scroll positions
       final scrollJson = prefs.getString('scrollPositions');
       if (scrollJson != null) {
@@ -934,15 +974,20 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       // is intentionally NOT persisted (default off on each launch so a stale
       // "collect mode" doesn't silently swallow real clicks).
       _wiktCollectedWords.value = prefs.getStringList('wiktCollectedWords') ?? <String>[];
-      _rebuildMainController = (String initialUrl) {
-      // Callbacks below close over THIS local, not the _controller field.
-      // The field is reassigned when a dead renderer forces a rebuild, and a
+      _buildTabController = (BrowserTab tab, String initialUrl) {
+      // Callbacks below close over THIS local and THIS tab, never the
+      // _controller getter, which means the shown tab's page. A tab's
+      // controller is replaced when a dead renderer forces a rebuild, and a
       // callback still in flight from the outgoing controller would otherwise
       // act on the incoming one — injecting the old page's scripts into the
-      // new WebView, or navigating it somewhere the user never asked for.
-      // A fresh local per call keeps each generation's callbacks on their own
-      // instance. Same shape as dialog2Controller.
+      // new WebView, or navigating it somewhere the user never asked for;
+      // live() screens those out. A hidden tab's callbacks update only that
+      // tab: what is drawn on screen (address bar, spinner, full screen, top
+      // bar, sheets) follows the shown tab, which shown() checks. Same shape
+      // as dialog2Controller.
       late final WebViewController c;
+      bool live() => identical(c, tab.controller);
+      bool shown() => live() && identical(tab, _activeTab);
       c = WebViewController()
         ..configureForMac(browserShortcuts: true)
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
@@ -952,7 +997,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           _openDialogWithWebview(msg.message.toString().replaceAll('"', ''));
         })
         ..addJavaScriptChannel('FullscreenChannel', onMessageReceived: (msg) {
-          if (identical(c, _controller)) _onWebFullscreenChange(msg);
+          if (shown()) _onWebFullscreenChange(msg);
         })
         // Caption lines the user ticked in snippet.js's subtitle sidebar,
         // on their way to the language webapp as manual playlist item(s).
@@ -964,16 +1009,19 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
             onMessageReceived: (msg) => _downloadYouTubeSubtitlesForPage(c, msg))
         ..addJavaScriptChannel('LocalSubtitles',
             onMessageReceived: (msg) => _openLocalSubtitlesForPage(c, msg))
-        ..addJavaScriptChannel('PdfIframeDetector', onMessageReceived: (msg) => _handlePdfIframe(msg.message))
+        ..addJavaScriptChannel('PdfIframeDetector',
+            onMessageReceived: (msg) => _handlePdfIframe(msg.message, page: c))
         ..addJavaScriptChannel('SpaNavigationDetector', onMessageReceived: (msg) {
-          if (mounted && identical(c, _controller)) _onSpaNavigation(msg.message);
+          if (mounted && live()) _onSpaNavigation(msg.message, tab: tab);
         })
-        ..addJavaScriptChannel('AdHostDetector', onMessageReceived: (msg) => _onJsAdHostDetected(msg.message))
+        ..addJavaScriptChannel('AdHostDetector', onMessageReceived: (msg) {
+          if (shown()) _onJsAdHostDetected(msg.message);
+        })
         ..addJavaScriptChannel('SelectionChannel', onMessageReceived: (_) {
-          if (_autoHideAppBar && !_showAppBar) _showAppBarWithTimer();
+          if (shown() && _autoHideAppBar && !_showAppBar) _showAppBarWithTimer();
         })
         ..addJavaScriptChannel('FindInPageShortcut', onMessageReceived: (_) {
-          if (identical(c, _controller)) unawaited(_dispatchFindToController(c));
+          if (shown()) unawaited(_dispatchFindToController(c));
         })
         // Android WebView does not implement speechSynthesis. The existing
         // native FlutterTts bridge also serves the main Cupitor language page.
@@ -984,7 +1032,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         // Listener can see them, so the Flutter-level double-tap / long-press
         // never fires. The injected JS posts here instead.
         ..addJavaScriptChannel('AppBarToggleChannel', onMessageReceived: (_) {
-          if (_autoHideAppBar) _toggleAppBar();
+          if (shown() && _autoHideAppBar) _toggleAppBar();
         })
         ..addJavaScriptChannel('SnippetLogChannel',
             onMessageReceived: _onSnippetLogMessage)
@@ -994,12 +1042,22 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         // (initial word-tap) and 'extend' (Prev/Next response) payloads.
         // SentenceFilterHandler is currently used only for an initial
         // 'ready' ping; reserved for future filter-side messages.
-        ..addJavaScriptChannel('SentenceTagHandler',
-            onMessageReceived: (msg) => _onSentenceTagMessage(msg.message))
-        ..addJavaScriptChannel('SentenceFilterHandler',
-            onMessageReceived: (msg) => _onSentenceFilterMessage(msg.message))
-        ..addJavaScriptChannel('LinkLongPress',
-            onMessageReceived: (msg) => _handleLinkLongPress(msg.message))
+        ..addJavaScriptChannel('SentenceTagHandler', onMessageReceived: (msg) {
+          if (shown()) _onSentenceTagMessage(msg.message);
+        })
+        ..addJavaScriptChannel('SentenceFilterHandler', onMessageReceived: (msg) {
+          if (shown()) _onSentenceFilterMessage(msg.message);
+        })
+        ..addJavaScriptChannel('LinkLongPress', onMessageReceived: (msg) {
+          if (shown()) _handleLinkLongPress(msg.message);
+        })
+        // What this page's media is doing, for the tab chip and the
+        // headphone keys; see kTabMediaReporterJs.
+        ..addJavaScriptChannel(kTabMediaChannel, onMessageReceived: (msg) {
+          if (!mounted || !live()) return;
+          final state = TabMediaState.parse(msg.message);
+          if (state != null) _onTabMediaReport(tab, state);
+        })
         ..setNavigationDelegate(
           NavigationDelegate(
             onNavigationRequest: (request) async {
@@ -1031,22 +1089,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                 // different things on Android and macOS for the same reading.
                 _liveSearchHistory.flush();
                 HistoryStore.record(url);
-                if (mounted) setState(() {
-                  _urlController.text = url;
-                  _currentPdfUrl = url;
-                  _lastStartedUrl = url;
-                  _extractedPdfHtml = null;
-                  _isTextView = false;
-                  _isShowingOurHtml = false;
-                  _handledPdfUrls.clear();
-                });
+                if (mounted) setState(() => _showPdfInTab(tab, url, onScreen: shown()));
                 return NavigationDecision.prevent;
               }
               if (Platform.isAndroid) {
-                if (_androidPendingUrls.contains(url)) {
+                if (tab.androidPendingUrls.contains(url)) {
                   // Second call for this URL = download listener fired = WebView
                   // cannot render the content. Check if it is a PDF.
-                  _androidPendingUrls.remove(url);
+                  tab.androidPendingUrls.remove(url);
                   try {
                     final response = await http
                         .head(Uri.parse(url))
@@ -1057,93 +1107,97 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                       HistoryStore.record(url);
                       // The navigation started but is prevented here, so it
                       // never reports finishing.
-                      if (identical(c, _controller)) _pageLoading.finished();
-                      setState(() {
-                        _urlController.text = url;
-                        _currentPdfUrl = url;
-                        _lastStartedUrl = url;
-                        _extractedPdfHtml = null;
-                        _isTextView = false;
-                        _isShowingOurHtml = false;
-                        _handledPdfUrls.clear();
-                      });
+                      if (live()) tab.loading.finished();
+                      setState(() => _showPdfInTab(tab, url, onScreen: shown()));
                       return NavigationDecision.prevent;
                     }
                   } catch (_) { /* network error — let it proceed */ }
                 } else {
                   // First call — allow, but remember so we catch the second call.
-                  _androidPendingUrls.add(url);
+                  tab.androidPendingUrls.add(url);
                   // Auto-clean after 30 s so the set never grows unbounded.
                   Future.delayed(
                     const Duration(seconds: 30),
-                    () => _androidPendingUrls.remove(url),
+                    () => tab.androidPendingUrls.remove(url),
                   );
                 }
               }
               return NavigationDecision.navigate;
             },
             onProgress: (percent) {
-              if (identical(c, _controller)) _pageLoading.progress(percent);
+              if (live()) tab.loading.progress(percent);
             },
             onWebResourceError: (error) {
-              if (identical(c, _controller)) {
-                _pageLoading.failed(isMainFrame: error.isForMainFrame ?? true);
+              if (live()) {
+                tab.loading.failed(isMainFrame: error.isForMainFrame ?? true);
               }
             },
             onPageStarted: (url) {
-              if (identical(c, _controller)) {
+              if (live()) {
                 _liveSearchHistory.flush();
-                _pageLoading.started();
+                tab.loading.started();
+                // The page that had media is gone.
+                _clearTabMedia(tab);
               }
               // A page torn down mid-fullscreen never reports leaving it.
-              if (Platform.isAndroid) _setVideoLandscape(false);
-              _hideAndroidFullscreen?.call();
-              if (_macPageFullscreen) _setMacPageFullscreen(false);
-              if (_isShowingOurHtml) return; // our own HTML page, don't reset state
+              if (shown()) {
+                if (Platform.isAndroid) _setVideoLandscape(false);
+                if (_macPageFullscreen) _setMacPageFullscreen(false);
+              }
+              tab.hideAndroidFullscreen?.call();
+              if (tab.isShowingOurHtml) return; // our own HTML page, don't reset state
               // Save scroll position of the page we're leaving
-              if (_prevPageUrl != null) _saveScrollPosition(_prevPageUrl!);
-              _prevPageUrl = url.split('#').first;
-              _lastStartedUrl = url;
+              if (tab.prevPageUrl != null) _saveScrollPosition(tab.prevPageUrl!, tab: tab);
+              tab.prevPageUrl = url.split('#').first;
+              tab.lastStartedUrl = url;
               setState(() {
                 // Show the clean URL without #page=N fragment
-                _urlController.text = url.split('#').first;
+                tab.address = url.split('#').first;
+                if (shown()) _urlController.text = tab.address;
                 if (_looksLikePdfUrl(url)) {
                   // Strip fragment (#page=N) when comparing so reloading
                   // the same PDF with a page anchor doesn't reset state.
                   final baseUrl = url.split('#').first;
-                  final baseCurrentPdf = (_currentPdfUrl ?? '').split('#').first;
+                  final baseCurrentPdf = (tab.currentPdfUrl ?? '').split('#').first;
                   if (baseCurrentPdf != baseUrl) {
-                    _currentPdfUrl = baseUrl;
-                    _extractedPdfHtml = null;
-                    _isTextView = false;
+                    tab.currentPdfUrl = baseUrl;
+                    tab.extractedPdfHtml = null;
+                    tab.isTextView = false;
                   }
                 } else {
-                  _currentPdfUrl = null;
-                  _extractedPdfHtml = null;
-                  _isTextView = false;
-                  _isShowingOurHtml = false;
-                  _handledPdfUrls.clear();
-                  _pdfViewerController = null;
-                  _pdfFitZoom = 0.0;
-                  _pdfZoomLevel = 0;
+                  tab.currentPdfUrl = null;
+                  tab.extractedPdfHtml = null;
+                  tab.isTextView = false;
+                  tab.isShowingOurHtml = false;
+                  tab.handledPdfUrls.clear();
+                  tab.pdfViewerController = null;
+                  tab.pdfFitZoom = 0.0;
+                  tab.pdfZoomLevel = 0;
                 }
               });
+              // The tab chip names the hidden tab's site.
+              if (live() && !shown()) _bumpMinimizedVersion();
               // On Android, start PDF detection right here — onPageFinished may never
               // fire if the WebView triggers a download intent for the content.
-              if (Platform.isAndroid && _currentPdfUrl == null) {
-                _checkForPdf(url);
+              if (Platform.isAndroid && tab.currentPdfUrl == null) {
+                _checkForPdf(url, tab: tab);
               }
               // Inject the YT ad-blocker as early as possible so its property
               // setter on window.ytInitialPlayerResponse can fire before
               // YouTube's inline assignment script. The script is hostname-
               // gated and idempotent, so it's safe to call on every navigation.
-              _injectYouTubeAdBlocker();
+              _injectYouTubeAdBlocker(c);
               // Inject the cached remote snippet here too — onPageFinished is
               // too late for hooks that need to be in place before the page's
               // own scripts run (e.g. Netflix XHR/fetch override on the
               // manifest endpoint). The snippet self-guards against duplicate
               // installs, so re-running on every navigation is safe.
-              _injectRemoteSnippetEarly();
+              _injectRemoteSnippetEarly(c);
+              // A quiet tab's page that is an audio or video file plays on
+              // load despite the web view's rule; hold it from the start.
+              if (Platform.isAndroid && live() && tab.quietUntilTouched) {
+                c.runJavaScript(kQuietMediaFileJs).catchError((Object _) {});
+              }
             },
             onPageFinished: (url) {
               _injectFindShortcut(c);
@@ -1152,66 +1206,82 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                 // Other websites keep their own native speech APIs untouched.
                 c.runJavaScript(_ttsPolyfillJs);
               }
-              if (identical(c, _controller)) _pageLoading.finished();
-              if (_isShowingOurHtml) {
-                _injectJs(); // only need word-click JS on our own text page
+              if (live()) {
+                tab.loading.finished();
+                _saveTabsSoon();
+                // A WebView is attached a moment after it is built, so the
+                // install run then can miss it while another WebView exists.
+                // A page that finished loading is attached.
+                _installRenderGuardSoon();
+                // Again, for a media file that started before the hold did.
+                if (Platform.isAndroid && tab.quietUntilTouched) {
+                  c.runJavaScript(kQuietMediaFileJs).catchError((Object _) {});
+                }
+              }
+              if (tab.isShowingOurHtml) {
+                _injectJs(c); // only need word-click JS on our own text page
                 c.runJavaScript(_linkLongPressJs);
                 // Scroll to preserved page position if switching from PDF view
-                if (_pendingScrollToPage != null && _pendingScrollToPage! > 1) {
-                  final pg = _pendingScrollToPage!;
-                  _pendingScrollToPage = null;
+                if (tab.pendingScrollToPage != null && tab.pendingScrollToPage! > 1) {
+                  final pg = tab.pendingScrollToPage!;
+                  tab.pendingScrollToPage = null;
                   c.runJavaScript(
                     'document.getElementById("pg-$pg")?.scrollIntoView({behavior:"instant"});'
                   );
                 }
                 return;
               }
-              _pendingPdfPage = null; // clear after PDF loads
+              tab.pendingPdfPage = null; // clear after PDF loads
               if (Platform.isAndroid) _attachAndroidAdBlocker();
-              _injectJs();
-              _injectAdBlocker();
-              _injectYouTubeAdBlocker();
+              _injectJs(c);
+              _injectAdBlocker(c);
+              _injectYouTubeAdBlocker(c);
               c.runJavaScript(_linkLongPressJs);
               if (Platform.isAndroid) c.runJavaScript(_fullscreenWatcherJs);
               if (Platform.isMacOS) c.runJavaScript(kInPageFullscreenJs);
-              _injectSpaHook();
-              _injectPageZoom();
-              _injectSelectionWatcher();
-              if (Platform.isMacOS) _injectAppBarGestureDetector();
+              _injectSpaHook(c);
+              c.runJavaScript(kTabMediaReporterJs).catchError((Object _) {});
+              _injectPageZoom(c);
+              _injectSelectionWatcher(c);
+              if (Platform.isMacOS) _injectAppBarGestureDetector(c);
               // Detect PDF by content-type (handles non-.pdf URLs like download links)
               // and defer _injectPdfDetector so it never fires on native PDF pages.
-              _detectPdfAndInject(url);
+              _detectPdfAndInject(url, tab: tab);
               // Where to come back to if the renderer dies and this WebView
               // has to be rebuilt from scratch.
-              _lastLoadedUrl = url;
-              _historyPageUrl = url;
-              _recordHistory(url);
+              tab.lastLoadedUrl = url;
+              tab.historyPageUrl = url;
+              _recordHistory(url, page: c);
               // Restore scroll position for this URL
-              _restoreScrollPosition(url);
-              _injectRemoteSnippet();
+              _restoreScrollPosition(url, tab: tab);
+              _injectRemoteSnippet(c);
               _injectScrollDiag(c, 'main');
             },
           ),
         );
       // Published only once fully built, so nothing can observe a half-wired
-      // controller through the field.
-      _controller = c;
-      _enableThirdPartyCookies(c);
+      // controller through the tab.
+      tab.controller = c;
+      // Sent ahead of the first load below. A quiet tab's page keeps the
+      // web view's "wait for a tap before playing" default until the user
+      // acts in the tab.
+      _enableThirdPartyCookies(c, playsWithoutTap: !tab.quietUntilTouched);
       final platform = c.platform;
       if (platform is AndroidWebViewController) {
         platform.setCustomWidgetCallbacks(
           onShowCustomWidget: (view, hide) {
-            if (!identical(c, _controller) || !mounted) return hide();
+            // Only the shown page may take over the screen.
+            if (!shown() || !mounted) return hide();
             setState(() {
-              _androidFullscreenView = view;
-              _hideAndroidFullscreen = hide;
+              tab.androidFullscreenView = view;
+              tab.hideAndroidFullscreen = hide;
             });
           },
           onHideCustomWidget: () {
-            if (!identical(c, _controller) || !mounted) return;
+            if (!live() || !mounted) return;
             setState(() {
-              _androidFullscreenView = null;
-              _hideAndroidFullscreen = null;
+              tab.androidFullscreenView = null;
+              tab.hideAndroidFullscreen = null;
             });
           },
         );
@@ -1223,10 +1293,28 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       // above is what puts those three in the right order.
       _loadWhenFrameScriptReady(c, initialUrl);
       };
-      _rebuildMainController!(savedUrl);
+      // Every saved tab comes back, but only the shown one loads now; the
+      // other is built on the first switch to it. Neither plays anything
+      // until the user acts in it.
+      final restored = [
+        for (var i = 0; i < savedTabs.urls.length; i++)
+          i == 0
+              ? (_tabs.first..address = savedTabs.urls[i])
+              : BrowserTab(id: i + 1, address: savedTabs.urls[i]),
+      ];
+      for (final tab in restored) {
+        tab.quietUntilTouched = true;
+      }
+      _tabs
+        ..clear()
+        ..addAll(restored);
+      _activeTab = restored[savedTabs.active];
+      _urlController.text = _activeTab.address;
+      _buildTabController!(_activeTab, _activeTab.address);
       setState(() {
         _isControllerReady = true;
       });
+      _bumpMinimizedVersion();
     });
   }
 
@@ -1378,17 +1466,22 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   /// Save current scroll position for the given URL.
-  Future<void> _saveScrollPosition(String url) async {
+  /// Saves the scroll position (or PDF page) of [url] in [tab], the shown tab
+  /// when omitted.
+  Future<void> _saveScrollPosition(String url, {BrowserTab? tab}) async {
+    final t = tab ?? _activeTab;
     if (url.isEmpty || url == 'about:blank') return;
     final baseUrl = url.split('#').first;
     double pos = 0;
-    if (_currentPdfUrl != null && !_isTextView) {
+    if (t.currentPdfUrl != null && !t.isTextView) {
       // PDF view: save page number as scroll position
-      pos = (_pdfViewerController?.pageNumber ?? 1).toDouble();
+      pos = (t.pdfViewerController?.pageNumber ?? 1).toDouble();
     } else {
       // WebView (HTML or text view): save scrollY
+      final page = t.controller;
+      if (page == null) return;
       try {
-        final result = await _controller.runJavaScriptReturningResult('window.scrollY');
+        final result = await page.runJavaScriptReturningResult('window.scrollY');
         pos = double.tryParse(result.toString()) ?? 0;
       } catch (_) {}
     }
@@ -1405,17 +1498,19 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     await prefs.setString('scrollPositions', jsonEncode(_scrollPositions));
   }
 
-  /// Restore scroll position for the given URL.
-  void _restoreScrollPosition(String url) {
+  /// Restore scroll position for the given URL in [tab], the shown tab when
+  /// omitted.
+  void _restoreScrollPosition(String url, {BrowserTab? tab}) {
+    final t = tab ?? _activeTab;
     final baseUrl = url.split('#').first;
     final pos = _scrollPositions[baseUrl];
     if (pos == null || pos <= 0) return;
-    if (_currentPdfUrl != null) {
+    if (t.currentPdfUrl != null) {
       // PDF view: restore page number
-      _pdfViewerController?.goToPage(pageNumber: pos.round());
+      t.pdfViewerController?.goToPage(pageNumber: pos.round());
     } else {
       // WebView: restore scrollY with a delay for layout to settle
-      _controller.runJavaScript(
+      t.controller?.runJavaScript(
         'setTimeout(function(){window.scrollTo(0,$pos);},300);'
       );
     }
@@ -1462,8 +1557,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// Watches the page for non-empty text selections and pings Flutter when one
   /// appears, so we can pop the app bar back into view. Debounced so that the
   /// channel doesn't fire for every cursor tick during a drag-select.
-  void _injectSelectionWatcher() {
-    _controller.runJavaScript(r'''
+  void _injectSelectionWatcher([WebViewController? page]) {
+    (page ?? _controller).runJavaScript(r'''
       (function(){
         if (window.__cupSelectionWatcher) return;
         window.__cupSelectionWatcher = true;
@@ -1492,8 +1587,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// on macOS, where the native WKWebView swallows pointer events before
   /// Flutter's Listener can see them. Posts to `AppBarToggleChannel` which
   /// drives the same `_toggleAppBar()` Android uses, so behavior matches.
-  void _injectAppBarGestureDetector() {
-    _controller.runJavaScript(r'''
+  void _injectAppBarGestureDetector([WebViewController? page]) {
+    (page ?? _controller).runJavaScript(r'''
       (function(){
         if (window.__cupAppBarGestures) return;
         window.__cupAppBarGestures = true;
@@ -1637,6 +1732,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         _showBookmarks();
       case DesktopBrowserShortcut.tools:
         _showToolsDrawer();
+      case DesktopBrowserShortcut.otherTab:
+        _newOrOtherTab();
     }
     return true;
   }
@@ -1721,8 +1818,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
 
   // Scaling is done with CSS `zoom`, not `transform: scale()` — see
   // lib/page_zoom.dart for why the transform broke scrolling in in-page modals.
-  void _injectPageZoom() {
-    _controller.runJavaScript(pageZoomJs(_pageZoomLevel));
+  void _injectPageZoom([WebViewController? page]) {
+    (page ?? _controller).runJavaScript(pageZoomJs(_pageZoomLevel));
   }
 
   /// Push the scroll probe's armed state into one WebView. Installing is
@@ -1773,7 +1870,11 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     final next = (_pageZoomLevel + delta).clamp(-4, 10);
     if (next == _pageZoomLevel) return;
     setState(() => _pageZoomLevel = next);
-    _injectPageZoom();
+    // One zoom for the browser, so both tabs read the same.
+    for (final tab in _tabs) {
+      final page = tab.controller;
+      if (page != null) _injectPageZoom(page);
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('pageZoom', _pageZoomLevel);
   }
@@ -1782,34 +1883,66 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// Sets [_currentPdfUrl] if confirmed. Safe to call from both
   /// onPageStarted and onPageFinished — the _lastStartedUrl guard
   /// discards results that arrive after the user has navigated away.
-  Future<void> _checkForPdf(String url) async {
-    if (_currentPdfUrl != null) return;
+  Future<void> _checkForPdf(String url, {BrowserTab? tab}) async {
+    final t = tab ?? _activeTab;
+    if (t.currentPdfUrl != null) return;
     try {
       final response = await http.head(Uri.parse(url)).timeout(const Duration(seconds: 5));
       final ct = response.headers['content-type'] ?? '';
       if (ct.contains('application/pdf')) {
-        if (!mounted || _lastStartedUrl != url) return;
-        setState(() { _currentPdfUrl = url; });
+        if (!mounted || t.lastStartedUrl != url) return;
+        setState(() { t.currentPdfUrl = url; });
       }
     } catch (_) { /* best-effort; non-critical */ }
   }
 
   /// After page load, check if the page is a PDF and — if not — inject the
   /// iframe PDF detector. (The detector must NOT run on native PDF pages.)
-  Future<void> _detectPdfAndInject(String url) async {
-    await _checkForPdf(url);
-    if (_currentPdfUrl != null) return; // it's a PDF — don't inject iframe detector
-    if (!mounted || _lastStartedUrl != url) return;
-    _injectPdfDetector();
+  Future<void> _detectPdfAndInject(String url, {BrowserTab? tab}) async {
+    final t = tab ?? _activeTab;
+    await _checkForPdf(url, tab: t);
+    if (t.currentPdfUrl != null) return; // it's a PDF — don't inject iframe detector
+    if (!mounted || t.lastStartedUrl != url) return;
+    final page = t.controller;
+    if (page != null) _injectPdfDetector(page);
   }
 
+  /// A PDF link in [tab] opens in the app's PDF view instead of the page.
+  /// The address bar follows only when the tab is [onScreen]. Call inside
+  /// setState.
+  void _showPdfInTab(BrowserTab tab, String url, {required bool onScreen}) {
+    tab.address = url;
+    if (onScreen) _urlController.text = url;
+    tab.currentPdfUrl = url;
+    tab.lastStartedUrl = url;
+    tab.extractedPdfHtml = null;
+    tab.isTextView = false;
+    tab.isShowingOurHtml = false;
+    tab.handledPdfUrls.clear();
+    // The tab chip names the hidden tab's site.
+    if (!onScreen) _bumpMinimizedVersion();
+    // Shown in place of a page, so no page load reports it.
+    _saveTabsSoon();
+  }
+
+  /// Switches the shown tab between its PDF view and the PDF's text.
+  ///
+  /// Extracting the text takes seconds, and the user may switch tabs
+  /// meanwhile. Everything belongs to the tab this started in, shown or not;
+  /// a result for a tab that closed, was rebuilt or moved on to another PDF
+  /// is dropped.
   Future<void> _togglePdfTextView() async {
-    if (_currentPdfUrl == null) return;
-    if (_isTextView) {
+    final tab = _activeTab;
+    final page = tab.controller;
+    final pdfUrl = tab.currentPdfUrl;
+    if (pdfUrl == null || page == null) return;
+    bool stillThere() =>
+        mounted && identical(tab.controller, page) && tab.currentPdfUrl == pdfUrl;
+    if (tab.isTextView) {
       // --- Text → PDF: get visible page number from text view ---
       int visiblePage = 1;
       try {
-        final result = await _controller.runJavaScriptReturningResult('''
+        final result = await page.runJavaScriptReturningResult('''
           (function() {
             var best = 1;
             var els = document.querySelectorAll('.pg[id^="pg-"]');
@@ -1824,47 +1957,49 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         ''');
         visiblePage = int.tryParse(result.toString()) ?? 1;
       } catch (_) {}
+      if (!stillThere()) return;
 
       // Switch state — PdfViewer overlay reappears and navigates to page
-      setState(() { _isTextView = false; _isShowingOurHtml = false; });
-      _pdfViewerController?.goToPage(pageNumber: visiblePage);
+      setState(() { tab.isTextView = false; tab.isShowingOurHtml = false; });
+      tab.pdfViewerController?.goToPage(pageNumber: visiblePage);
       return;
     }
 
     // --- PDF → Text: get current page from PdfViewer ---
-    int currentPage = _pdfViewerController?.pageNumber ?? 1;
+    int currentPage = tab.pdfViewerController?.pageNumber ?? 1;
 
     // Build or reuse cached rich HTML
-    if (_extractedPdfHtml == null) {
-      setState(() => _isExtractingPdf = true);
+    if (tab.extractedPdfHtml == null) {
+      setState(() => tab.isExtractingPdf = true);
+      String? html;
       try {
-        final response = await http.get(Uri.parse(_currentPdfUrl!), headers: {
+        final response = await http.get(Uri.parse(pdfUrl), headers: {
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
         }).timeout(const Duration(seconds: 20));
         if (response.statusCode != 200) {
           debugPrint('PDF fetch failed: HTTP ${response.statusCode}');
-          setState(() => _isExtractingPdf = false);
-          return;
+        } else {
+          final doc = await PdfDocument.openData(response.bodyBytes);
+          html = await _buildPdfHtml(doc);
+          await doc.dispose();
         }
-        final doc = await PdfDocument.openData(response.bodyBytes);
-        _extractedPdfHtml = await _buildPdfHtml(doc);
-        await doc.dispose();
       } catch (e) {
         debugPrint('PDF extraction error: $e');
-        setState(() => _isExtractingPdf = false);
-        return;
       }
-      setState(() => _isExtractingPdf = false);
+      if (!mounted) return;
+      setState(() => tab.isExtractingPdf = false);
+      if (html == null || !stillThere()) return;
+      tab.extractedPdfHtml = html;
     }
-    if (_extractedPdfHtml == null || _extractedPdfHtml!.isEmpty) {
+    final html = tab.extractedPdfHtml;
+    if (html == null || html.isEmpty) {
       debugPrint('No extractable text in PDF (image-based?).');
       return;
     }
-    setState(() { _isTextView = true; _isShowingOurHtml = true; });
-    await _controller.loadHtmlString(_extractedPdfHtml!);
-    // After page loads, scroll to the page marker
-    _pendingScrollToPage = currentPage;
-    // onPageFinished will inject utils.js and scroll to the page marker
+    setState(() { tab.isTextView = true; tab.isShowingOurHtml = true; });
+    // Set before loading: onPageFinished scrolls to it and injects utils.js.
+    tab.pendingScrollToPage = currentPage;
+    await page.loadHtmlString(html);
   }
 
   // ---------------------------------------------------------------------------
@@ -2323,7 +2458,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     target.runJavaScript(kClearFindJavaScript).catchError((Object _) {});
   }
 
-  Future<void> _injectSpaHook() {
+  Future<void> _injectSpaHook([WebViewController? page]) {
     const js = r'''
       (function() {
         if (window._spaHooked) return;
@@ -2339,24 +2474,33 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         window.addEventListener('hashchange', notify);
       })();
     ''';
-    return _controller.runJavaScript(js);
+    return (page ?? _controller).runJavaScript(js);
   }
 
-  void _onSpaNavigation(String url) async {
-    setState(() => _urlController.text = url);
+  /// The page in [tab] (the shown tab when omitted) changed its address
+  /// without loading a new document.
+  void _onSpaNavigation(String url, {BrowserTab? tab}) {
+    final t = tab ?? _activeTab;
+    final page = t.controller;
+    setState(() {
+      t.address = url;
+      if (identical(t, _activeTab)) _urlController.text = url;
+    });
+    // The tab chip names the hidden tab's site.
+    if (!identical(t, _activeTab)) _bumpMinimizedVersion();
     // Same-URL state updates still need the page hooks, but aren't new visits.
-    if (_historyPageUrl != url) {
-      _historyPageUrl = url;
-      if (!_liveSearchHistory.onNavigation(url)) _recordHistory(url);
+    if (t.historyPageUrl != url) {
+      t.historyPageUrl = url;
+      if (!_liveSearchHistory.onNavigation(url)) _recordHistory(url, page: page);
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('lastUrl', url);
-    if (!mounted) return;
-    _injectJs();
-    _injectRemoteSnippet();
-    _injectAdBlocker();
-    _injectYouTubeAdBlocker();
-    _injectPdfDetector();
+    _saveTabsSoon();
+    if (!mounted || page == null || !identical(page, t.controller)) return;
+    _injectJs(page);
+    _injectRemoteSnippet(page);
+    _injectAdBlocker(page);
+    _injectYouTubeAdBlocker(page);
+    _injectPdfDetector(page);
+    page.runJavaScript(kTabMediaReporterJs).catchError((Object _) {});
   }
 
   /// Remembers [url] for the URL bar's suggestions.
@@ -2364,13 +2508,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// The title is read first and the row written once, rather than writing
   /// twice and patching the title in: a second write arriving after the
   /// same-visit window would count the page as visited twice.
-  Future<void> _recordHistory(String url) async {
+  Future<void> _recordHistory(String url, {WebViewController? page}) async {
     if (!isRecordableHistoryUrl(url)) return;
     var title = '';
     try {
       // A wedged renderer never answers. Two seconds, then record without it;
       // the next visit fills the title in.
-      title = (await _controller.getTitle().timeout(
+      title = (await (page ?? _controller).getTitle().timeout(
             const Duration(seconds: 2),
           )) ??
           '';
@@ -2378,7 +2522,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     await HistoryStore.record(url, title: title);
   }
 
-  Future<void> _injectPdfDetector() {
+  Future<void> _injectPdfDetector([WebViewController? page]) {
     const js = r'''
       (function() {
         function checkEl(el) {
@@ -2406,10 +2550,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         }
       })();
     ''';
-    return _controller.runJavaScript(js);
+    return (page ?? _controller).runJavaScript(js);
   }
 
-  Future<void> _handlePdfIframe(String message) async {
+  /// Replaces a PDF frame in [page] (the shown tab's when omitted) with the
+  /// PDF's text.
+  Future<void> _handlePdfIframe(String message, {WebViewController? page}) async {
+    final target = page ?? _controller;
     try {
       final data = jsonDecode(message) as Map<String, dynamic>;
       final id = data['id'] as String;
@@ -2448,34 +2595,36 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           el.parentNode.replaceChild(div, el);
         })();
       ''';
-      _controller.runJavaScript(js);
+      target.runJavaScript(js);
     } catch (e) {
       debugPrint('PDF handling error: $e');
     }
   }
 
-  Future<void> _injectJs() async {
+  /// Word lookup and sentence tagging for [page], the shown tab's when omitted.
+  Future<void> _injectJs([WebViewController? page]) async {
+    final c = page ?? _controller;
     // Skip injection entirely on user-excluded URLs so word-lookup +
     // sentence-tagging never wrap or intercept clicks on those pages.
     // The current URL is the most reliable source of truth (URL bar
     // reflects it but may lag through redirects — controller wins).
-    final currentUrl = await _controller.currentUrl() ?? _urlController.text;
+    final currentUrl = await c.currentUrl() ?? (identical(c, _activeTab.controller) ? _urlController.text : '');
     if (LookupExclusions.matches(currentUrl)) return;
     final jsCode = await rootBundle.loadString('assets/js/utils.js');
-    await _controller.runJavaScript(jsCode);
+    await c.runJavaScript(jsCode);
     // Sentence-tagging companion script — depends on utils.js wrapping
     // words into .clickable-word spans, so injected immediately after.
     try {
       final stagJs = await rootBundle.loadString('assets/js/sentence_tag.js');
-      await _controller.runJavaScript(stagJs);
+      await c.runJavaScript(stagJs);
       // Push the segmentation scope BEFORE rehydrate — the rehydrate
       // path mirrors the capture path's scope choice, so swapping the
       // scope on every page load is one of the first JS-side actions.
-      await _controller.runJavaScript(
+      await c.runJavaScript(
         "window.__cupitorSetSegmentationScope && window.__cupitorSetSegmentationScope('$_tagSegmentationScope');",
       );
       // Push current capture-mode flag in case the JS just reloaded.
-      await _controller.runJavaScript(
+      await c.runJavaScript(
         'window.__cupitorSetCaptureMode && window.__cupitorSetCaptureMode(${_tagCaptureArmed ? 'true' : 'false'});',
       );
       // Push per-language text-transform rules and apply BEFORE rehydrate
@@ -2490,20 +2639,21 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         final applyCall = _tagTransformsEnabled
             ? 'window.__cupitorApplyTextTransforms && window.__cupitorApplyTextTransforms();'
             : '';
-        await _controller.runJavaScript(
+        await c.runJavaScript(
           'window.__cupitorTextTransforms = ${jsonEncode(payload)};'
           'window.__cupitorTransformsEnabled = $_tagTransformsEnabled;'
           '$applyCall',
         );
       } catch (_) { /* transforms are a soft dependency */ }
-      await _rehydrateTagsForCurrentPage();
+      // Tags are drawn on the shown page; a hidden tab gets them on switch.
+      if (identical(c, _activeTab.controller)) await _rehydrateTagsForCurrentPage();
       if (_tagFilterTagIds.isNotEmpty) {
-        await _controller.runJavaScript(
+        await c.runJavaScript(
           "window.__cupitorApplyFilter && window.__cupitorApplyFilter(${jsonEncode(jsonEncode(_tagFilterTagIds.toList()))});",
         );
       }
       if (_tagMasksVisible) {
-        await _controller.runJavaScript(
+        await c.runJavaScript(
           'window.__cupitorSetMasksVisible && window.__cupitorSetMasksVisible(true);',
         );
       }
@@ -3134,18 +3284,19 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
   }
 
-  void _injectRemoteSnippet() {
+  void _injectRemoteSnippet([WebViewController? page]) {
+    final target = page ?? _controller;
     http.get(
       Uri.parse('https://raw.githubusercontent.com/trexsatya/trexsatya.github.io/refs/heads/gh-pages/db/js/snippet.js'),
     ).timeout(const Duration(seconds: 5)).then((response) {
       if (response.statusCode == 200) {
         _cachedRemoteSnippet = response.body;
-        _controller.runJavaScript(_wrapSnippetWithLogShim(_cachedRemoteSnippet!));
+        target.runJavaScript(_wrapSnippetWithLogShim(_cachedRemoteSnippet!));
       }
     }).catchError((_) {
       // Network unavailable, timeout, or server error — skip silently
       if (_cachedRemoteSnippet != null) {
-        _controller.runJavaScript(_wrapSnippetWithLogShim(_cachedRemoteSnippet!));
+        target.runJavaScript(_wrapSnippetWithLogShim(_cachedRemoteSnippet!));
       }
     });
   }
@@ -3157,10 +3308,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// late for that first call). No network — if the cache is empty (first
   /// run after install), this no-ops and onPageFinished does the full fetch.
   /// The snippet self-guards against double-install via __cup* flags.
-  void _injectRemoteSnippetEarly() {
+  void _injectRemoteSnippetEarly([WebViewController? page]) {
     final cached = _cachedRemoteSnippet;
     if (cached == null) return;
-    try { _controller.runJavaScript(_wrapSnippetWithLogShim(cached)); } catch (_) {}
+    try { (page ?? _controller).runJavaScript(_wrapSnippetWithLogShim(cached)); } catch (_) {}
   }
 
   /// Where the frame agent lives. Remote like `snippet.js`, so a reader that
@@ -3321,16 +3472,20 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   /// Issues [c]'s first navigation once the frame agent is registered.
+  /// An empty [url] is a new tab waiting for an address: it is made ready the
+  /// same way but loads nothing.
   void _loadWhenFrameScriptReady(WebViewController c, String url) {
-    final target = Uri.parse(url);
+    // A malformed address must not throw out of a startup callback and leave
+    // the app on its spinner; the page is built and stays empty instead.
+    final target = Uri.tryParse(url);
     if (!Platform.isAndroid && !Platform.isMacOS) {
-      c.loadRequest(target);
+      if (url.isNotEmpty && target != null) c.loadRequest(target);
       return;
     }
     _awaitFrameScript().then((_) async {
       await c.macConfigurationReady;
       await BraveAdblock.install(c);
-      if (!mounted) return;
+      if (!mounted || url.isEmpty || target == null) return;
       try {
         c.loadRequest(target);
       } catch (_) {
@@ -3392,18 +3547,19 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     return 'no WebView found after 12 attempts';
   }
 
-  /// Android's ids for every WebView this screen owns: the main page, the
-  /// language page (dialog1) and each other-site panel (dialog2).
+  /// Android's ids for every WebView this screen owns: each built tab's page,
+  /// shown or hidden, the language page (dialog1) and each other-site panel
+  /// (dialog2).
   ///
   /// The guard finds the rest by walking the windows, but a WebView only
   /// joins a window once Flutter has laid out its platform view, a few frames
-  /// after the dialog opens or later still for a dialog1 loaded without
-  /// showing. A walk at that moment still finds the main page, so it doesn't
+  /// after a tab or dialog opens or later still for a dialog1 loaded without
+  /// showing. A walk at that moment still finds the shown page, so it doesn't
   /// retry, and the new WebView stays unguarded. By id, Android can reach a
   /// WebView whether or not it is on screen yet.
   List<int> _ownedAndroidWebViewIds() => [
         for (final c in [
-          if (_isControllerReady) _controller,
+          for (final tab in _tabs) ?tab.controller,
           ?dialogController,
           ..._dialog2Controllers.values,
         ])
@@ -3452,29 +3608,42 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// next build creates a fresh one around the new controller. Without it the
   /// widget keeps rendering the dead WebView no matter what the field says.
   void _recreateAfterRendererDeath() {
-    final rebuild = _rebuildMainController;
+    final rebuild = _buildTabController;
     if (rebuild == null) return; // died before the first build; nothing to redo
-    // The dead controller cannot be asked for its URL, and the address bar may
-    // hold something the user is midway through typing — which loadRequest
-    // rejects outright for having no scheme, throwing from the LAST line of
-    // the cascade and leaving a fully built but never-navigated WebView.
-    // Prefer the last URL that actually loaded.
-    final target = _firstLoadableUrl([_lastLoadedUrl, _urlController.text.trim()])
-        ?? 'https://google.com';
-    // Nor does it finish the load it was in the middle of.
-    _pageLoading.finished();
+    // Every WebView shares the renderer, so every built tab goes with it. A
+    // tab not built yet (restored, never shown) had nothing to lose.
+    final targets = <BrowserTab, String>{};
+    for (final tab in _tabs) {
+      if (tab.controller == null) continue;
+      // The dead controller cannot be asked for its URL, and the address bar
+      // may hold something the user is midway through typing — which
+      // loadRequest rejects outright for having no scheme, throwing from the
+      // LAST line of the cascade and leaving a fully built but
+      // never-navigated WebView. Prefer the last URL that actually loaded.
+      final typed = identical(tab, _activeTab) ? _urlController.text.trim() : tab.address;
+      targets[tab] = _firstLoadableUrl([tab.lastLoadedUrl, typed]) ?? 'https://google.com';
+      // Nor does it finish the load it was in the middle of.
+      tab.loading.finished();
+      // The reload is the app's doing, not the user's: nothing plays until
+      // they act in the tab again.
+      tab.quietUntilTouched = true;
+    }
     setState(() {
       _isControllerReady = false;
       // A dead WebView never reports leaving fullscreen.
-      _androidFullscreenView = null;
-      _hideAndroidFullscreen = null;
+      for (final tab in targets.keys) {
+        tab.androidFullscreenView = null;
+        tab.hideAndroidFullscreen = null;
+      }
     });
     if (Platform.isAndroid) _setVideoLandscape(false);
-    try {
-      rebuild(target);
-    } catch (e) {
-      _appendSnippetLog('warn', '[renderer] rebuild failed: $e');
-    }
+    targets.forEach((tab, target) {
+      try {
+        rebuild(tab, target);
+      } catch (e) {
+        _appendSnippetLog('warn', '[renderer] rebuild failed: $e');
+      }
+    });
     setState(() => _isControllerReady = true);
     // dialog1 reads its controller from a FIELD, and its WebViewWidget is
     // re-evaluated every time _dialogErrorNotifier fires — so it can be
@@ -3817,7 +3986,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// cookies are explicitly enabled. Cookies themselves persist across dialog
   /// open/close cycles by default because Android's CookieManager is shared
   /// across all WebViews in the app.
-  void _enableThirdPartyCookies(WebViewController controller) {
+  void _enableThirdPartyCookies(WebViewController controller, {bool playsWithoutTap = true}) {
     if (!Platform.isAndroid) return;
     try {
       final cookieMgr = WebViewCookieManager().platform;
@@ -3827,7 +3996,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         cookieMgr.setAcceptThirdPartyCookies(platform, true);
       }
     } catch (_) { /* best-effort — fall back to default cookie policy */ }
-    _configureAndroidWebView(controller);
+    _configureAndroidWebView(controller, playsWithoutTap: playsWithoutTap);
   }
 
   /// Extra Android-only WebView configuration required by sites like Spotify
@@ -3835,7 +4004,11 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// DRM (which Android exposes via the `PROTECTED_MEDIA_ID` permission). Also
   /// blanket-grants common media permissions (mic / camera / midi) when a page
   /// requests them, since the user already had to trust the URL to load it.
-  void _configureAndroidWebView(WebViewController controller) {
+  ///
+  /// Without [playsWithoutTap], the page keeps the web view's default of
+  /// waiting for a tap before playing: a restored browser tab, until the user
+  /// acts in it (see `_wakeTab`).
+  void _configureAndroidWebView(WebViewController controller, {bool playsWithoutTap = true}) {
     if (!Platform.isAndroid) return;
     try {
       final platform = controller.platform;
@@ -3848,7 +4021,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       // start audio if the WebView's `mediaPlaybackRequiresUserGesture` is
       // left at its default `true` — they treat the missing gesture as an
       // autoplay-blocked signal and don't even attempt playback.
-      platform.setMediaPlaybackRequiresUserGesture(false);
+      if (playsWithoutTap) platform.setMediaPlaybackRequiresUserGesture(false);
       // Honour the page's <meta name="viewport">. webview_flutter_android
       // constructs every controller with useWideViewPort=false +
       // loadWithOverviewMode=true, which means the WebView IGNORES the meta
@@ -5624,14 +5797,16 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
   }
 
-  void _loadUrl() async {
+  void _loadUrl() {
     final url = _normalizeUrl(_urlController.text);
     final uri = Uri.tryParse(url);
     if (uri != null && uri.isAbsolute) {
       _urlController.text = url;
+      // Typing an address is acting in the shown tab. The wake is sent ahead
+      // of the load, so the new page may play.
+      unawaited(_wakeTab(_activeTab));
       _controller.loadRequest(uri);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('lastUrl', url);
+      _saveTabsSoon();
     }
   }
 
@@ -6083,9 +6258,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   void _ensureFloatingChipsOverlay() {
     if (_floatingChipsEntry != null) return;
     _floatingChipsEntry = OverlayEntry(builder: (_) {
-      return ValueListenableBuilder<int>(
-        valueListenable: _minimizedVersion,
-        builder: (ctx, _, __) {
+      return ListenableBuilder(
+        listenable: Listenable.merge([_minimizedVersion, _browserOnTop]),
+        builder: (ctx, _) {
           final size = MediaQuery.of(ctx).size;
           final chips = <Widget>[];
           var slot = 0;
@@ -6121,6 +6296,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
               onClose: () => _closeMinimizedDialog2(dialogId),
             ));
             slot++;
+          }
+          final other = _otherTab;
+          if (other != null && _browserOnTop.value) {
+            chips.add(_buildTabChip(other, size));
           }
           return Stack(children: chips);
         },
@@ -9013,13 +9192,20 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
               dialogController?.runJavaScript(_mediaKeysShimJs);
               // Auto-unmute any YouTube/HTML5 media that autoplayed muted.
               dialogController?.runJavaScript(_autoUnmuteYouTubeJs);
-              // Activate the MediaSession while we're on our language page
-              // (where the YT iframe lives). Other hosts deactivate so we
-              // don't steal media keys from other apps in the background.
+              // The language page (where the YT iframe lives) takes the media
+              // keys while it is loaded; another page in dialog1 gives them
+              // up, so we don't steal media keys from other apps in the
+              // background. A browser tab that owns the keys keeps the
+              // session on either way (_syncMediaSession).
               final onLanguagePage = url.startsWith(_dialogUrl);
               // A hidden background page doesn't take the media keys;
               // _showDialog1 hands them over when it first appears.
-              if (!_dialog1BackgroundOnly) _setMediaSessionActive(onLanguagePage);
+              if (!_dialog1BackgroundOnly) {
+                _languagePageWantsKeys = onLanguagePage;
+                // A page other than the language page has no language media.
+                if (!onLanguagePage) _mediaOwner.remove(kLanguagePageSource);
+                _syncMediaSession();
+              }
               dialogController?.runJavaScript(jsCodeToFilterData(_currentDialogText));
               _dialog1Loading = false;
               // Captures are only heard by the study page; on any other page
@@ -9100,7 +9286,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _bumpMinimizedVersion();
     if (_dialog1BackgroundOnly) {
       _dialog1BackgroundOnly = false;
-      _setMediaSessionActive(_dialog1Loaded);
+      _languagePageWantsKeys = _dialog1Loaded;
+      _syncMediaSession();
     }
     final screenWidth = MediaQuery.of(context).size.width;
     final screenHeight = MediaQuery.of(context).size.height;
@@ -9829,7 +10016,48 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     final playing = req['playing'] as bool? ?? false;
     final title = req['title'] as String?;
     final artist = req['artist'] as String?;
-    _setMediaSessionState(playing: playing, title: title, artist: artist);
+    _languageMedia = (playing: playing, title: title, artist: artist);
+    _mediaOwner.report(kLanguagePageSource, audiblePlaying: playing);
+    _syncMediaSession();
+  }
+
+  /// A headphone or lock-screen key goes to the tab that owns the keys, and
+  /// otherwise to the language page, as it always has.
+  void _dispatchMediaKey(String key) {
+    final id = tabIdOfMediaSource(_mediaOwner.owner);
+    final tab = id == null ? null : _tabs.where((t) => t.id == id).firstOrNull;
+    if (tab == null) {
+      _dispatchMediaKeyToDialog1(key);
+      return;
+    }
+    final js = tabMediaJsForKey(key);
+    if (js != null) unawaited(_runTabMedia(tab, js));
+  }
+
+  /// Points the media session at the owner of the keys. It is on while a tab
+  /// owns them or the language page is showing, and shows what the owner
+  /// last reported: for a tab, its page title, with its site as the artist.
+  void _syncMediaSession() {
+    final id = tabIdOfMediaSource(_mediaOwner.owner);
+    final ownerTab = id == null ? null : _tabs.where((t) => t.id == id).firstOrNull;
+    _setMediaSessionActive(_languagePageWantsKeys || ownerTab != null);
+    if (ownerTab != null) {
+      final media = ownerTab.media.value;
+      _setMediaSessionState(
+        playing: media.playing,
+        title: media.title,
+        artist: Uri.tryParse(ownerTab.address)?.host ?? '',
+      );
+      return;
+    }
+    final language = _languageMedia;
+    if (language != null) {
+      _setMediaSessionState(
+        playing: language.playing,
+        title: language.title,
+        artist: language.artist,
+      );
+    }
   }
 
   // ---- AudioBridge: persist manual-entry recordings on disk ----
@@ -11283,6 +11511,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
               ),
             ),
             ListTile(
+              leading: const Icon(Icons.open_in_browser),
+              title: const Text('Open in other tab'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _openInOtherTab(link);
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.link),
               title: const Text('Copy Link'),
               onTap: () {
@@ -11815,6 +12051,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   void _onPagePointerDown(PointerDownEvent e) {
+    // Only the shown tab's page takes touches.
+    unawaited(_wakeTab(_activeTab));
     _handleDoubleTapDetection();
     _pointerDownPos = e.position;
     _longPressTimer?.cancel();
@@ -11889,8 +12127,331 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
   }
 
+  // ---------- Browser tabs ----------
+
+  /// Saves the tab list a second from now, so a burst of loads and in-place
+  /// navigations writes once.
+  void _saveTabsSoon() {
+    _saveTabsTimer?.cancel();
+    _saveTabsTimer = Timer(const Duration(seconds: 1), _saveTabs);
+  }
+
+  /// Saves each tab's address and which tab is shown, for the next launch.
+  void _saveTabs() {
+    _saveTabsTimer?.cancel();
+    _saveTabsTimer = null;
+    final saved = SavedTabs.fromAddresses(
+      [for (final tab in _tabs) tab.address],
+      _tabs.indexOf(_activeTab),
+    );
+    if (saved == null) return;
+    unawaited(SharedPreferences.getInstance()
+        .then((prefs) => prefs.setString(kBrowserTabsPref, saved.encode())));
+  }
+
+  /// The user acted in [tab]: a page restored quietly may play from now on.
+  ///
+  /// A quiet tab's page is built with the Android web view's "wait for a tap
+  /// before playing" rule left on (see [_configureAndroidWebView]); this
+  /// turns it off as for every other page. That rule doesn't hold a page that
+  /// is itself an audio or video file, so such a page is held by
+  /// [kQuietMediaFileJs], which [kWakeMediaFileJs] ends. On macOS pages
+  /// always wait for a tap and nothing is held.
+  Future<void> _wakeTab(BrowserTab tab) async {
+    if (!tab.quietUntilTouched) return;
+    tab.quietUntilTouched = false;
+    final page = tab.controller;
+    if (page == null) return;
+    final platform = page.platform;
+    if (platform is! AndroidWebViewController) return;
+    // Sent before anything awaits, so a load the caller issues next already
+    // finds the rule off. A page torn down meanwhile has nothing to play.
+    final ruleOff = platform
+        .setMediaPlaybackRequiresUserGesture(false)
+        .catchError((Object _) {});
+    await page.runJavaScript(kWakeMediaFileJs).catchError((Object _) {});
+    await ruleOff;
+  }
+
+  /// [tab]'s page reported its media: the chip redraws, and audible playback
+  /// it started takes the headphone keys.
+  void _onTabMediaReport(BrowserTab tab, TabMediaState state) {
+    tab.media.value = state;
+    _mediaOwner.report(
+      tabMediaSource(tab.id),
+      audiblePlaying: state.hasMedia && state.playing,
+    );
+    _syncMediaSession();
+  }
+
+  /// [tab]'s page is gone, and its media with it; the keys fall back.
+  void _clearTabMedia(BrowserTab tab) {
+    tab.media.value = const TabMediaState.none();
+    _mediaOwner.remove(tabMediaSource(tab.id));
+    _syncMediaSession();
+  }
+
+  /// Runs a media command or seek in [tab]'s page, for the chip's buttons and
+  /// the headphone keys. Either is acting in that tab, so it wakes first.
+  Future<void> _runTabMedia(BrowserTab tab, String js) async {
+    await _wakeTab(tab);
+    final page = tab.controller;
+    if (page == null || !_tabs.contains(tab)) return;
+    await page.runJavaScript(js).catchError((Object _) {});
+  }
+
+  /// Opens the second tab. With [show], it becomes the shown tab with an
+  /// empty address bar to type into; otherwise [url] loads behind the shown
+  /// tab, which stays on screen.
+  Future<void> _openNewTab({String? url, bool show = true}) async {
+    final build = _buildTabController;
+    if (_tabs.length >= kMaxBrowserTabs || build == null) return;
+    final tab = BrowserTab(
+      id: _tabs.map((t) => t.id).reduce(math.max) + 1,
+      address: url ?? '',
+    );
+    build(tab, url ?? '');
+    setState(() => _tabs.add(tab));
+    _installRenderGuardSoon();
+    _bumpMinimizedVersion();
+    _saveTabsSoon();
+    if (!show) return;
+    // The leaving page hides the keyboard as it lets go of focus, so the
+    // address bar is focused only after that.
+    await _switchToTab(tab);
+    if (!mounted || !identical(tab, _activeTab)) return;
+    setState(() => _showAppBar = true);
+    // Android: the bar is shown for a tap rather than focused. The new tab's
+    // WebView takes the native focus, and the keyboard with it, as it is
+    // attached a moment later, and nothing reports when; a field focused
+    // before that looks ready but its keys go to the empty page.
+    if (Platform.isAndroid) return;
+    // The address field exists only once the bar is drawn.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && identical(tab, _activeTab)) _urlFocusNode.requestFocus();
+    });
+  }
+
+  /// Opens a new tab when there is one, or shows the other one.
+  void _newOrOtherTab() {
+    final other = _otherTab;
+    if (other == null) {
+      unawaited(_openNewTab());
+    } else {
+      unawaited(_switchToTab(other));
+    }
+  }
+
+  /// Shows [tab]. Find and full screen belong to the page being left, so both
+  /// end first. Completes once the leaving page has let go of keyboard focus.
+  Future<void> _switchToTab(BrowserTab tab) async {
+    if (identical(tab, _activeTab) || !_tabs.contains(tab)) return;
+    _closeFindBar();
+    final leaving = _activeTab;
+    // Typing belongs to the shown page, but a hidden page keeps the native
+    // keyboard focus: close the keyboard, have the leaving page let go of its
+    // text field, and on Android take the view focus back from its WebView.
+    // Otherwise the next keys land in a page no longer on screen.
+    unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+    final pageLetGo = leaving.controller
+            ?.runJavaScript(kReleasePageFocusJs)
+            .catchError((Object _) {}) ??
+        Future<void>.value();
+    // In order: a page that lets go of a text field hides the keyboard, and
+    // that must happen before anything focuses a field of its own.
+    final released = pageLetGo.then((_) => Platform.isAndroid
+        ? _permsChannel
+            .invokeMethod<bool>('releaseWebViewFocus')
+            .catchError((Object _) => false)
+        : false);
+    if (Platform.isAndroid) _setVideoLandscape(false);
+    leaving.hideAndroidFullscreen?.call();
+    if (_macPageFullscreen) _setMacPageFullscreen(false);
+    // A restored tab gets its page on the first switch to it, still quiet:
+    // switching isn't acting in the page.
+    if (tab.controller == null) {
+      _buildTabController?.call(tab, tab.address);
+      _installRenderGuardSoon();
+    }
+    setState(() {
+      // Dropped here too, so the leaving page's full-screen view can't come
+      // back if the page reports leaving it late.
+      leaving.androidFullscreenView = null;
+      leaving.hideAndroidFullscreen = null;
+      _activeTab = tab;
+      _urlController.text = tab.address;
+    });
+    _bumpMinimizedVersion();
+    _saveTabsSoon();
+    final page = tab.controller;
+    if (page != null) unawaited(_syncTagState(page));
+    if (_videoNoteEnabled) _videoNotePoller.start();
+    _scheduleAppBarHide();
+    await released;
+  }
+
+  /// Brings [page]'s tags in line with the current tag settings, which may
+  /// have changed while its tab was hidden, and draws its saved tags.
+  Future<void> _syncTagState(WebViewController page) async {
+    try {
+      await page.runJavaScript(
+        'window.__cupitorSetCaptureMode && window.__cupitorSetCaptureMode(${_tagCaptureArmed ? 'true' : 'false'});',
+      );
+      await _rehydrateTagsForCurrentPage();
+      await page.runJavaScript(
+        "window.__cupitorApplyFilter && window.__cupitorApplyFilter(${jsonEncode(jsonEncode(_tagFilterTagIds.toList()))});",
+      );
+      await page.runJavaScript(
+        'window.__cupitorSetMasksVisible && window.__cupitorSetMasksVisible(${_tagMasksVisible ? 'true' : 'false'});',
+      );
+    } catch (_) { /* sentence_tag is a soft dependency */ }
+  }
+
+  /// Closes [tab], the tab that isn't showing; the shown tab can't be closed.
+  /// Its media stops with its page.
+  void _closeTab(BrowserTab tab) {
+    if (identical(tab, _activeTab) || !_tabs.contains(tab)) return;
+    final page = tab.controller;
+    // A Lookup hold would otherwise be released into a page that is gone.
+    if (page != null && identical(_lookupHoldController, page)) {
+      _lookupHoldController = null;
+    }
+    // Callbacks still in flight from the page now act on nothing.
+    tab.controller = null;
+    // Its media stops with its page, and the keys fall back.
+    _clearTabMedia(tab);
+    setState(() => _tabs.remove(tab));
+    _bumpMinimizedVersion();
+    _saveTabsSoon();
+    if (page != null) _shutdownDialogWebView(page);
+    // After the frame that removes its page and chip, which still listen to
+    // its notifiers.
+    WidgetsBinding.instance.addPostFrameCallback((_) => tab.dispose());
+  }
+
+  /// Loads [url] in the tab that isn't showing, opening that tab if needed,
+  /// and keeps the shown tab on screen. Choosing the link is the user's
+  /// action, so the page may start playing straight away.
+  void _openInOtherTab(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) return;
+    final other = _otherTab;
+    if (other == null) {
+      unawaited(_openNewTab(url: url, show: false));
+      return;
+    }
+    setState(() {
+      other.address = url;
+      // The page replaces whatever the tab showed, a PDF or its text
+      // included; left set, the new page would be taken for the app's own
+      // text page and get none of the page scripts.
+      other.currentPdfUrl = null;
+      other.extractedPdfHtml = null;
+      other.isTextView = false;
+      other.isShowingOurHtml = false;
+    });
+    // Sent ahead of the load, so a tab restored quietly may play this page.
+    unawaited(_wakeTab(other));
+    final page = other.controller;
+    if (page == null) {
+      _buildTabController?.call(other, url);
+      _installRenderGuardSoon();
+    } else {
+      unawaited(page.loadRequest(uri).catchError((_) {}));
+    }
+    _bumpMinimizedVersion();
+    _saveTabsSoon();
+  }
+
+  /// The chip for the tab that isn't showing. It starts bottom left, clear of
+  /// the dialog chips, which stack up from the bottom right.
+  Widget _buildTabChip(BrowserTab other, Size size) {
+    return ValueListenableBuilder<TabMediaState>(
+      key: const ValueKey('__tab__'),
+      valueListenable: other.media,
+      builder: (_, media, __) => BrowserTabChip(
+        label: tabChipLabel(other.address),
+        media: media,
+        startPosition:
+            _chipPositions['__tab__'] ?? Offset(12, size.height - 140),
+        screenSize: size,
+        onSwitch: () => unawaited(_switchToTab(other)),
+        // The media buttons show only once the page reports media.
+        onTogglePlay: () => unawaited(
+            _runTabMedia(other, tabMediaCommandJs(TabMediaCommand.toggle))),
+        onRewind: () => unawaited(_runTabMedia(other, tabMediaSeekJs(-10))),
+        onClose: () => _closeTab(other),
+        onPositionChanged: (p) => _chipPositions['__tab__'] = p,
+      ),
+    );
+  }
+
+  /// [tab]'s page with its own PDF view on top when it has one.
+  Widget _buildTabPage(BrowserTab tab) {
+    final page = tab.controller;
+    final pdfUrl = tab.currentPdfUrl;
+    bool showing() => identical(tab, _activeTab);
+    return Stack(
+        children: [
+          if (page != null)
+            pageCursor(WebViewWidget(controller: page))
+          else
+            const SizedBox.expand(),
+          if (pdfUrl != null && !tab.isTextView)
+            Positioned.fill(
+              child: PdfViewer.uri(
+                Uri.parse(pdfUrl),
+                controller: tab.pdfViewerController ??= PdfViewerController(),
+                params: PdfViewerParams(
+                  enableTextSelection: true,
+                  onTextSelectionChange: (selections) {
+                    final text = selections
+                        .map((s) => s.ranges.map((r) =>
+                          s.pageText.fullText.substring(r.start, r.end)
+                        ).join())
+                        .join(' ')
+                        .trim();
+                    tab.pdfSelectedText = text;
+                    if (text.isNotEmpty && showing()) _showAppBarWithTimer();
+                  },
+                  backgroundColor: Colors.white,
+                  calculateInitialZoom: (doc, ctrl, fitZoom, coverZoom) {
+                    tab.pdfFitZoom = fitZoom;
+                    final current = tab.currentPdfUrl;
+                    if (current != null) {
+                      final saved = _scrollPositions[current.split('#').first];
+                      if (saved != null && saved > 1) {
+                        Future.delayed(const Duration(milliseconds: 100), () {
+                          tab.pdfViewerController?.goToPage(pageNumber: saved.round());
+                        });
+                      }
+                    }
+                    return fitZoom * (1.0 + tab.pdfZoomLevel * 0.25).clamp(0.25, 4.0);
+                  },
+                  onViewSizeChanged: (viewSize, oldSize, ctrl) {
+                    if (tab.pdfFitZoom > 0 && showing()) {
+                      WidgetsBinding.instance.addPostFrameCallback(
+                          (_) { if (mounted && showing()) _applyPdfZoom(); });
+                    }
+                  },
+                ),
+              ),
+            ),
+        ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    // The tab chip lives in the root overlay, above every screen, so it is
+    // told whether this one is on top. Told after the frame: another part of
+    // the tree can't be rebuilt from inside this build.
+    final onTop = ModalRoute.isCurrentOf(context) ?? true;
+    if (onTop != _browserOnTop.value) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _browserOnTop.value = onTop;
+      });
+    }
     final showWideBrowserTools =
         _hasWideBrowserToolbar(MediaQuery.sizeOf(context).width);
     if (_showWideBrowserTools != showWideBrowserTools) {
@@ -12033,6 +12594,13 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           ),
         if (_showWideBrowserTools) ...[
           IconButton(
+            icon: Icon(_otherTab == null ? Icons.add_box_outlined : Icons.tab),
+            tooltip: _otherTab == null
+                ? 'New tab (${_desktopShortcutLabel('T')})'
+                : 'Switch to ${tabChipLabel(_otherTab!.address)} (${_desktopShortcutLabel('T')})',
+            onPressed: _newOrOtherTab,
+          ),
+          IconButton(
             icon: Icon(_findOverlay != null ? Icons.search_off : Icons.search),
             tooltip: _findOverlay != null ? 'Close find' : 'Find in page (${_desktopShortcutLabel('F')})',
             onPressed: _hasVisibleWebViewForFind() ? _toggleMainPageFind : null,
@@ -12078,6 +12646,21 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
             onPressed: () => menu.isOpen ? menu.close() : menu.open(),
           ),
           menuChildren: [
+            if (_otherTab == null)
+              MenuItemButton(
+                leadingIcon: const Icon(Icons.add_box_outlined),
+                onPressed: () => unawaited(_openNewTab()),
+                child: const Text('New tab'),
+              )
+            else
+              MenuItemButton(
+                leadingIcon: const Icon(Icons.tab_unselected),
+                onPressed: () {
+                  final other = _otherTab;
+                  if (other != null) _closeTab(other);
+                },
+                child: const Text('Close other tab'),
+              ),
             MenuItemButton(
               leadingIcon: const Icon(Icons.bookmark_add_outlined),
               onPressed: _addBookmark,
@@ -12238,49 +12821,11 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
             // Main content — fills entire screen
             ColorFiltered(
               colorFilter: _isEinkMode ? einkColorFilter : identityColorFilter,
-              child: Stack(
-                children: [
-                  pageCursor(WebViewWidget(controller: _controller)),
-                  if (_currentPdfUrl != null && !_isTextView)
-                    Positioned.fill(
-                      child: PdfViewer.uri(
-                        Uri.parse(_currentPdfUrl!),
-                        controller: _pdfViewerController ??= PdfViewerController(),
-                        params: PdfViewerParams(
-                          enableTextSelection: true,
-                          onTextSelectionChange: (selections) {
-                            final text = selections
-                                .map((s) => s.ranges.map((r) =>
-                                  s.pageText.fullText.substring(r.start, r.end)
-                                ).join())
-                                .join(' ')
-                                .trim();
-                            _pdfSelectedText = text;
-                            if (text.isNotEmpty) _showAppBarWithTimer();
-                          },
-                          backgroundColor: Colors.white,
-                          calculateInitialZoom: (doc, ctrl, fitZoom, coverZoom) {
-                            _pdfFitZoom = fitZoom;
-                            if (_currentPdfUrl != null) {
-                              final saved = _scrollPositions[_currentPdfUrl!.split('#').first];
-                              if (saved != null && saved > 1) {
-                                Future.delayed(const Duration(milliseconds: 100), () {
-                                  _pdfViewerController?.goToPage(pageNumber: saved.round());
-                                });
-                              }
-                            }
-                            return fitZoom * (1.0 + _pdfZoomLevel * 0.25).clamp(0.25, 4.0);
-                          },
-                          onViewSizeChanged: (viewSize, oldSize, ctrl) {
-                            if (_pdfFitZoom > 0) {
-                              WidgetsBinding.instance.addPostFrameCallback(
-                                  (_) { if (mounted) _applyPdfZoom(); });
-                            }
-                          },
-                        ),
-                      ),
-                    ),
-                ],
+              child: TabPages(
+                ids: [for (final tab in _tabs) tab.id],
+                shownId: _activeTab.id,
+                builder: (id) =>
+                    _buildTabPage(_tabs.firstWhere((tab) => tab.id == id)),
               ),
             ),
             // Double-tap + long-press detector for the auto-hiding app bar.

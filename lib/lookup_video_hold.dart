@@ -17,9 +17,11 @@
 /// the dialog.
 library;
 
-// Native media, or the subtitle panel's Spotify player adapter. The adapter
-// owns Spotify playback, so do not also hold its hidden backing media twice.
-const String _videosJs = '''
+/// Defines `__cupLookupVideos()`: native media in the page and its same-site
+/// frames, or the subtitle panel's Spotify player adapter when present. The
+/// adapter owns Spotify playback, so its hidden backing media is not listed
+/// twice. Shared with the browser-tab media script (lib/tab_media.dart).
+const String kPageMediaElementsJs = '''
 function __cupLookupVideos() {
   var adapted = window.__cupCaptionPlayer;
   var out = adapted ? [adapted] : [].slice.call(document.querySelectorAll('video, audio'));
@@ -38,7 +40,7 @@ function __cupLookupVideos() {
 /// before release adds whatever has started playing since.
 const String kHoldVideosForLookupJs = '''
 (function () {
-  $_videosJs
+  $kPageMediaElementsJs
   var held = window.__cupLookupHeld || [];
   __cupLookupVideos().forEach(function (v) {
     if (v.paused || v.ended) return;

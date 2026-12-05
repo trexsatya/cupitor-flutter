@@ -417,6 +417,7 @@ class MainActivity : FlutterActivity() {
                     },
                     result
                 )
+                "releaseWebViewFocus" -> result.success(releaseWebViewFocus())
                 "attachLocalMedia" -> attachLocalMedia(call.argument<String>("dir"), result)
                 "stopNativeRecording" -> stopNativeRecording(result)
                 "cancelNativeRecording" -> cancelNativeRecording(result)
@@ -829,6 +830,21 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
+    /**
+     * Called as a browser tab is hidden. Its page keeps Android's view focus,
+     * and Flutter can't move it (the WebView plugin doesn't report focus to the
+     * framework), so a hardware keyboard would keep typing into the hidden page
+     * and Flutter's own text fields couldn't raise the soft keyboard. The
+     * focused WebView lets go and the Flutter view takes focus back. Returns
+     * whether a WebView held focus.
+     */
+    private fun releaseWebViewFocus(): Boolean {
+        val focused = window.decorView.findFocus() as? WebView ?: return false
+        focused.clearFocus()
+        findViewById<View>(FLUTTER_VIEW_ID)?.requestFocus()
+        return true
+    }
+
     // ---- Surviving a dead WebView renderer ---------------------------------
     //
     // Every WebView in the app shares ONE sandboxed renderer process. When that
@@ -1106,13 +1122,14 @@ class MainActivity : FlutterActivity() {
     }
 
     // ---------------------------------------------------------------------------
-    // MediaSession — captures wired/Bluetooth headset media buttons while a
-    // YouTube iframe is playing inside dialog1. The session is only kept
-    // active while Dart explicitly enables it (i.e. while the language page
-    // is loaded), so we don't steal media keys from other apps the rest of
-    // the time. Callbacks forward to Dart via `onKey`; Dart in turn dispatches
-    // a `cupitorMediaKey` CustomEvent into the page so the page can choose
-    // custom behavior (replay previous video, etc.).
+    // MediaSession — captures wired/Bluetooth headset and lock-screen media
+    // buttons. The session is only kept active while Dart explicitly enables
+    // it (while the language page is loaded, or while a browser tab owns the
+    // keys because it started audible media), so we don't steal media keys
+    // from other apps the rest of the time. Callbacks forward to Dart via
+    // `onKey`; Dart sends each key to the owning tab's page, or as a
+    // `cupitorMediaKey` CustomEvent into the language page so the page can
+    // choose custom behavior (replay previous video, etc.).
     // ---------------------------------------------------------------------------
     private var mediaSession: MediaSessionCompat? = null
     private var mediaKeysChannel: MethodChannel? = null

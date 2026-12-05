@@ -39,6 +39,7 @@ class MainFlutterWindow: NSWindow {
   private let browserShortcutViews = NSHashTable<WKWebView>.weakObjects()
   private static let browserShortcuts = [
     "l": "address", "r": "reload", "d": "addBookmark", "b": "bookmarks", ",": "tools",
+    "t": "otherTab",
   ]
 
   override func awakeFromNib() {
