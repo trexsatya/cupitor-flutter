@@ -3379,8 +3379,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     // before any WebView exists to attach to.
     for (var attempt = 0; attempt < 12; attempt++) {
       try {
-        final res =
-            await _permsChannel.invokeMethod<String>('installRenderGuard');
+        // Asked afresh on every attempt: at startup the main page's
+        // controller only appears after the first tries.
+        final res = await _permsChannel.invokeMethod<String>(
+            'installRenderGuard', {'webViewIds': _ownedAndroidWebViewIds()});
         if (res == null || !res.startsWith('no-webview')) return res ?? 'no reply';
       } catch (e) {
         return 'install failed: $e';
@@ -3389,6 +3391,25 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     }
     return 'no WebView found after 12 attempts';
   }
+
+  /// Android's ids for every WebView this screen owns: the main page, the
+  /// language page (dialog1) and each other-site panel (dialog2).
+  ///
+  /// The guard finds the rest by walking the windows, but a WebView only
+  /// joins a window once Flutter has laid out its platform view, a few frames
+  /// after the dialog opens or later still for a dialog1 loaded without
+  /// showing. A walk at that moment still finds the main page, so it doesn't
+  /// retry, and the new WebView stays unguarded. By id, Android can reach a
+  /// WebView whether or not it is on screen yet.
+  List<int> _ownedAndroidWebViewIds() => [
+        for (final c in [
+          if (_isControllerReady) _controller,
+          ?dialogController,
+          ..._dialog2Controllers.values,
+        ])
+          if (c.platform case final AndroidWebViewController p)
+            p.webViewIdentifier,
+      ];
 
   /// The renderer died and the guard kept the app alive. Every WebView in the
   /// app shared that renderer, so they are all dead — there is no "which one"
@@ -3460,10 +3481,16 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     // rebuilt in place. Replace the controller first, then pulse the notifier
     // so the builder runs again and wraps the NEW one.
     if (dialogController != null) {
+      // Only dialog1's page records, and it died with the renderer, so no
+      // one is left to stop a recording it started. A hidden dialog1 keeps
+      // its recording running and reloads in the background, which skips
+      // the stop a shown page's reload makes.
+      if (_recordingHasMic) _stopNativeRecordingIfAny();
       dialogController = null;
       // The rebuild below takes the "no controller yet" branch, which resets
-      // the loaded flag for us.
-      _openDialogWithWebview(''); // builds a fresh controller synchronously
+      // the loaded flag for us. A dialog1 the user closed or minimized stays
+      // out of sight: its page reloads in the background.
+      _openDialogWithWebview('', show: _dialog1Visible); // builds a fresh controller synchronously
       _dialogErrorNotifier.value = 'Reloading — the web content was reclaimed.';
       _dialogErrorNotifier.value = null;
     }

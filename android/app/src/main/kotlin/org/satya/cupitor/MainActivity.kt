@@ -139,6 +139,10 @@ class MainActivity : FlutterActivity() {
     // callback, long after configureFlutterEngine's local scope is gone.
     private var permsChannel: MethodChannel? = null
 
+    // A renderer-death report to Dart is queued and not yet sent; further
+    // RenderGuardClient calls for the same death join it.
+    private var rendererGoneReportPending = false
+
     // Hosts already surfaced to Dart this page-load — prevents re-notifying for the same host.
     // Accessed from both the intercept thread (background) and main thread, so backed by a
     // concurrent set to avoid posting a Runnable for every flagged URL on a busy page.
@@ -407,7 +411,12 @@ class MainActivity : FlutterActivity() {
                     call.argument<String>("script") ?: "", result
                 )
                 "frameScriptStatus" -> frameScriptStatus(result)
-                "installRenderGuard" -> installRenderGuard(result)
+                "installRenderGuard" -> installRenderGuard(
+                    call.argument<List<Number>>("webViewIds").orEmpty().mapNotNull {
+                        WebViewFlutterAndroidExternalApi.getWebView(flutterEngine, it.toLong())
+                    },
+                    result
+                )
                 "attachLocalMedia" -> attachLocalMedia(call.argument<String>("dir"), result)
                 "stopNativeRecording" -> stopNativeRecording(result)
                 "cancelNativeRecording" -> cancelNativeRecording(result)
@@ -843,16 +852,19 @@ class MainActivity : FlutterActivity() {
     // API 26 is the floor for the whole feature: onRenderProcessGone,
     // getWebViewClient() and setRendererPriorityPolicy all arrived there.
     // Below it the guard is a no-op and the old behaviour stands.
-    private fun installRenderGuard(result: MethodChannel.Result) {
+    private fun installRenderGuard(owned: List<WebView>, result: MethodChannel.Result) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             result.success("unsupported: needs API 26")
             return
         }
-        // allWebViews(), not a decorView walk: dialog1 and dialog2 can live in
-        // their own windows, and a WebView missed here is one that still takes
-        // the app down.
+        // [owned] are the WebViews Dart named by id. They are reached whether
+        // or not they are in a window yet: a dialog's WebView joins one only
+        // once Flutter lays out its platform view, after this call has run.
+        // allWebViews() adds every other WebView, and not by a decorView walk:
+        // dialog1 and dialog2 can live in their own windows, and a WebView
+        // missed here is one that still takes the app down.
         val views = try {
-            allWebViews()
+            LinkedHashSet(owned).apply { addAll(allWebViews()) }
         } catch (e: Exception) {
             result.success("failed to scan views: " + (e.message ?: ""))
             return
@@ -912,16 +924,26 @@ class MainActivity : FlutterActivity() {
             // reporting it rather than swallowing it.
             val crashed = try { detail?.didCrash() ?: false } catch (e: Exception) { false }
             val priority = try { detail?.rendererPriorityAtExit() ?: -1 } catch (e: Exception) { -1 }
-            try {
-                permsChannel?.invokeMethod(
-                    "onRenderProcessGone",
-                    mapOf("didCrash" to crashed, "priorityAtExit" to priority)
-                )
-            } catch (e: Exception) {
-                // If Dart cannot be reached we still must not return false —
-                // that would reinstate exactly the crash we are here to stop.
+            // One death calls this once for every WebView it took, one after
+            // another in a single main-thread task. Dart rebuilds every
+            // WebView on each report, so they are sent as one, after that task.
+            if (!rendererGoneReportPending) {
+                rendererGoneReportPending = true
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    rendererGoneReportPending = false
+                    try {
+                        permsChannel?.invokeMethod(
+                            "onRenderProcessGone",
+                            mapOf("didCrash" to crashed, "priorityAtExit" to priority)
+                        )
+                    } catch (e: Exception) {
+                        // Nothing to do: the views are already handled below.
+                    }
+                }
             }
-            // true = "handled, do not kill the app".
+            // true = "handled, do not kill the app". Returned for every view,
+            // reported or not, and even if Dart cannot be reached: false would
+            // reinstate exactly the crash we are here to stop.
             return true
         }
 
