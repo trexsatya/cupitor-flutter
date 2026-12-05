@@ -7,7 +7,8 @@ enum DesktopBrowserShortcut {
   reload('R', LogicalKeyboardKey.keyR, 'Reload the page'),
   addBookmark('D', LogicalKeyboardKey.keyD, 'Bookmark the current page'),
   bookmarks('B', LogicalKeyboardKey.keyB, 'Open Bookmarks'),
-  tools(',', LogicalKeyboardKey.comma, 'Open Tools');
+  tools(',', LogicalKeyboardKey.comma, 'Open Tools'),
+  otherTab('T', LogicalKeyboardKey.keyT, 'Open a new tab, or switch to the other tab');
 
   const DesktopBrowserShortcut(this.label, this.key, this.description);
 

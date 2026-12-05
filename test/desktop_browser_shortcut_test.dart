@@ -44,4 +44,18 @@ void main() {
     expect(lookup(LogicalKeyboardKey.keyB, shift: true), isNull);
     expect(lookup(LogicalKeyboardKey.keyF), isNull);
   });
+
+  test('Command-T opens or switches to the other tab', () {
+    expect(
+      desktopBrowserShortcutForKey(
+        LogicalKeyboardKey.keyT,
+        macOS: true,
+        metaPressed: true,
+        controlPressed: false,
+        altPressed: false,
+        shiftPressed: false,
+      ),
+      DesktopBrowserShortcut.otherTab,
+    );
+  });
 }
