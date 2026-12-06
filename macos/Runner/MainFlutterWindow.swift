@@ -624,6 +624,35 @@ final class JSPanelUIDelegate: NSObject, WKUIDelegate {
     }
   }
 
+  /// `<input type="file">`: WKWebView shows no file chooser unless its UI
+  /// delegate does, and the plugin's delegate doesn't. Every page's file
+  /// import (playlists, Ask AI, vocabulary, study calls, local subtitles)
+  /// goes through here. The page checks the file type itself, as it does on
+  /// Android, so every file is selectable.
+  func webView(
+    _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+    initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void
+  ) {
+    let panel = Self.openPanel(
+      multiple: parameters.allowsMultipleSelection, directories: parameters.allowsDirectories)
+    let finish: (NSApplication.ModalResponse) -> Void = { response in
+      completionHandler(response == .OK ? panel.urls : nil)
+    }
+    if let window = webView.window {
+      panel.beginSheetModal(for: window, completionHandler: finish)
+    } else {
+      finish(panel.runModal())
+    }
+  }
+
+  static func openPanel(multiple: Bool, directories: Bool) -> NSOpenPanel {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = directories
+    panel.allowsMultipleSelection = multiple
+    return panel
+  }
+
   private func present(
     _ alert: NSAlert, on webView: WKWebView,
     completion: @escaping (NSApplication.ModalResponse) -> Void

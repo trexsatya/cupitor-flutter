@@ -70,6 +70,20 @@ class RunnerTests: XCTestCase {
     }
   }
 
+  func testFileInputsGetAnOpenPanelOnEveryConfiguredWebView() {
+    let view = WKWebView()
+    let open = #selector(WKUIDelegate.webView(_:runOpenPanelWith:initiatedByFrame:completionHandler:))
+    XCTAssertFalse(view.uiDelegate?.responds(to: open) ?? false)
+    JSPanelUIDelegate.install(on: view)
+    XCTAssertTrue(view.uiDelegate?.responds(to: open) ?? false)
+
+    let single = JSPanelUIDelegate.openPanel(multiple: false, directories: false)
+    XCTAssertEqual([single.canChooseFiles, single.allowsMultipleSelection, single.canChooseDirectories],
+      [true, false, false])
+    let many = JSPanelUIDelegate.openPanel(multiple: true, directories: false)
+    XCTAssertTrue(many.allowsMultipleSelection)
+  }
+
   func testBrowserPopupKeepsTheOpenerAndItsDataStore() {
     let browser = BrowserWindows()
     let configuration = WKWebViewConfiguration()
