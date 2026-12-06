@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'local_music.dart';
 import 'save_file.dart';
+import 'study_file_save.dart';
 import 'webview_file_picker.dart';
 import 'snippet_log_export.dart';
 import 'package:flutter/foundation.dart'
@@ -4827,6 +4828,43 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     }
   }
 
+  /// Saves a text file the study page hands over (see study_file_save.dart),
+  /// and tells the page how it went.
+  Future<void> _handleStudyFileSave(WebViewController ctrl, String message) async {
+    if (!mounted || !identical(ctrl, dialogController)) return;
+    final request = StudyFileSaveRequest.parse(message);
+    if (request == null) return;
+    // Only the study page itself may ask.
+    final url = Uri.tryParse(await ctrl.currentUrl() ?? '');
+    final studyUrl = Uri.parse(_dialogUrl);
+    if (!mounted || !identical(ctrl, dialogController) || url == null ||
+        url.scheme != studyUrl.scheme || url.authority != studyUrl.authority ||
+        url.path != studyUrl.path) {
+      return;
+    }
+    String status;
+    try {
+      final saved = await saveBytesToPickedFile(
+        dialogTitle: 'Save file',
+        fileName: request.fileName,
+        bytes: utf8.encode(request.text),
+      );
+      status = saved == null ? 'cancelled' : 'saved';
+    } catch (e) {
+      debugPrint('[FileSaveBridge] save failed: $e');
+      status = 'failed';
+    }
+    if (!mounted || !identical(ctrl, dialogController)) return;
+    if (status == 'failed') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not save "${request.fileName}".')),
+      );
+    }
+    try {
+      await ctrl.runJavaScript(request.replyScript(status));
+    } catch (_) {}
+  }
+
   void _showToolsTimerAlert() {
     if (!_toolsTimerAlertPending || !mounted ||
         WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
@@ -9103,6 +9141,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         //     dialog1 and opens the EPUB reader at the given chapter.
         ..addJavaScriptChannel('PlaylistBridge',
             onMessageReceived: (msg) => _handlePlaylistBridge(msg.message))
+        // The study page's downloads (files for an AI chat, the AI guide):
+        // the web view can't save them, so the app's save dialog does.
+        ..addJavaScriptChannel('FileSaveBridge',
+            onMessageReceived: (msg) => _handleStudyFileSave(ctrl, msg.message))
         // Language-app ↔ Cupitor bridge for the notification feature.
         // Ops + events: spec §Bridge. Acks via cupitorNotifAck.
         ..addJavaScriptChannel('NotifBridge',
