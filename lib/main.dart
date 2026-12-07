@@ -598,6 +598,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   bool _filmotBlacklistDisabled = false;
   int _filmotContextBefore = 2;
   int _filmotContextAfter = 2;
+  FilmotContextUnit _filmotContextUnit = FilmotContextUnit.lines;
+  int _filmotSecondsBefore = 3;
+  int _filmotSecondsAfter = 6;
   int _nextFilmotPlaybackSession = 0;
   final _filmotPlaybackSessions = <String, int>{};
   final _filmotPlaybackStatus = <String, ValueNotifier<String?>>{};
@@ -954,6 +957,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       _filmotChannelBlacklist = (prefs.getStringList('filmotChannelBlacklist') ?? []).toSet();
       _filmotContextBefore = (prefs.getInt('filmotContextBefore') ?? 2).clamp(0, 15);
       _filmotContextAfter = (prefs.getInt('filmotContextAfter') ?? 2).clamp(0, 15);
+      _filmotContextUnit = prefs.getString('filmotContextUnit') == FilmotContextUnit.seconds.name
+          ? FilmotContextUnit.seconds : FilmotContextUnit.lines;
+      _filmotSecondsBefore = (prefs.getInt('filmotSecondsBefore') ?? 3).clamp(0, 60);
+      _filmotSecondsAfter = (prefs.getInt('filmotSecondsAfter') ?? 6).clamp(1, 60);
       final savedJson = prefs.getString('savedVideos');
       if (savedJson != null) {
         try {
@@ -5899,10 +5906,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     bool hasRedirected = false;
     final String dialogIdForBridge = dialogId;
     late final WebViewController dialog2Controller;
-    dialog2Controller = WebViewController()
+    dialog2Controller = newWebViewController(playsWithoutTap: true)
       ..configureForMac()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setUserAgent(_userAgent)
+      ..setUserAgent(Platform.isMacOS ? _macUserAgent : _userAgent)
       ..addJavaScriptChannel('FilmotBridge', onMessageReceived: (msg) => _handleFilmotMessage(dialogIdForBridge, msg.message))
       ..addJavaScriptChannel('WiktCollect', onMessageReceived: (msg) => _handleWiktCollectMessage(msg.message))
       ..addJavaScriptChannel('FindInPageShortcut', onMessageReceived: (_) {
@@ -6420,6 +6427,16 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     await prefs.setInt('filmotContextAfter', _filmotContextAfter);
   }
 
+  Future<void> _saveFilmotSeconds(FilmotContextUnit unit, int before, int after) async {
+    _filmotContextUnit = unit;
+    _filmotSecondsBefore = before;
+    _filmotSecondsAfter = after;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('filmotContextUnit', unit.name);
+    await prefs.setInt('filmotSecondsBefore', before);
+    await prefs.setInt('filmotSecondsAfter', after);
+  }
+
   void _clearFilmotPlayback(String dialogId, {bool dispose = false}) {
     _filmotPlaybackSessions.remove(dialogId);
     final status = _filmotPlaybackStatus[dialogId];
@@ -6442,6 +6459,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   Future<void> _showFilmotContextPlayback(BuildContext ctx, String dialogId, WebViewController controller) async {
     var before = _filmotContextBefore;
     var after = _filmotContextAfter;
+    var unit = _filmotContextUnit;
+    var secondsBefore = _filmotSecondsBefore;
+    var secondsAfter = _filmotSecondsAfter;
     final play = await showDialog<bool>(
       context: ctx,
       builder: (dctx) => StatefulBuilder(builder: (_, update) => AlertDialog(
@@ -6450,15 +6470,37 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Play each result from the selected video onward, including the lines around its match.'),
+            const Text('Play each result from the selected video onward, with some context around its match.'),
             const SizedBox(height: 16),
+            SegmentedButton<FilmotContextUnit>(
+              segments: const [
+                ButtonSegment(value: FilmotContextUnit.lines, label: Text('Caption lines')),
+                ButtonSegment(value: FilmotContextUnit.seconds, label: Text('Seconds')),
+              ],
+              selected: {unit},
+              onSelectionChanged: (v) => update(() => unit = v.first),
+            ),
+            const SizedBox(height: 8),
+            if (unit == FilmotContextUnit.lines) ...[
+              Row(children: [
+                const Expanded(child: Text('Lines before')),
+                _lineCountPicker(value: before, onChanged: (v) => update(() => before = v)),
+              ]),
+              Row(children: [
+                const Expanded(child: Text('Lines after')),
+                _lineCountPicker(value: after, onChanged: (v) => update(() => after = v)),
+              ]),
+              const SizedBox(height: 4),
+              const Text('A result without usable captions plays the seconds below instead.',
+                  style: TextStyle(fontSize: 12)),
+            ],
             Row(children: [
-              const Expanded(child: Text('Lines before')),
-              _lineCountPicker(value: before, onChanged: (v) => update(() => before = v)),
+              const Expanded(child: Text('Seconds before')),
+              _secondsPicker(value: secondsBefore, onChanged: (v) => update(() => secondsBefore = v)),
             ]),
             Row(children: [
-              const Expanded(child: Text('Lines after')),
-              _lineCountPicker(value: after, onChanged: (v) => update(() => after = v)),
+              const Expanded(child: Text('Seconds after')),
+              _secondsPicker(value: secondsAfter, min: 1, onChanged: (v) => update(() => secondsAfter = v)),
             ]),
           ],
         ),
@@ -6471,6 +6513,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
     if (play != true || !ctx.mounted || !_dialog2Controllers.containsKey(dialogId)) return;
     unawaited(_saveFilmotContext(before, after));
+    unawaited(_saveFilmotSeconds(unit, secondsBefore, secondsAfter));
     final session = ++_nextFilmotPlaybackSession;
     _filmotPlaybackSessions[dialogId] = session;
     _filmotPlaybackStatus[dialogId]?.value = 'Loading captions…';
@@ -6481,7 +6524,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       ]);
       if (_filmotPlaybackSessions[dialogId] != session) return;
       final reply = decodeFilmotReply(await controller.runJavaScriptReturningResult(
-        filmotContextPlaybackJavaScript(captureScript: scripts[0], playbackScript: scripts[1], session: session, before: before, after: after),
+        filmotContextPlaybackJavaScript(captureScript: scripts[0], playbackScript: scripts[1], session: session,
+            before: before, after: after, unit: unit, secondsBefore: secondsBefore, secondsAfter: secondsAfter),
       ).timeout(const Duration(seconds: 5)));
       if (reply?['outsideFilmot'] == true) throw StateError('Open a Filmot search result first.');
       if (reply == null) throw StateError('The Filmot player did not respond.');
@@ -8650,6 +8694,17 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
   }
 
+  Widget _secondsPicker({required int value, int min = 0, required ValueChanged<int> onChanged}) {
+    final choices = filmotContextSecondChoices.where((s) => s >= min).toList();
+    if (!choices.contains(value)) choices..add(value)..sort();
+    return DropdownButton<int>(
+      value: value,
+      isDense: true,
+      items: [for (final s in choices) DropdownMenuItem<int>(value: s, child: Text('${s}s'))],
+      onChanged: (v) { if (v != null) onChanged(v); },
+    );
+  }
+
   Future<void> _saveCurrentFilmotVideo(String dialogId, WebViewController controller) async {
     try {
       final js = await _filmotScripts.load(FilmotScript.saveVideo);
@@ -9085,7 +9140,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       // Callbacks compare against this to ignore a controller that has since
       // been replaced (page reclaim): its late events must not touch the new one.
       late final WebViewController ctrl;
-      ctrl = dialogController = WebViewController()
+      ctrl = dialogController = newWebViewController(playsWithoutTap: true)
         ..configureForMac(wordMapsPage: _dialogUrl)
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
         ..setUserAgent(_userAgent)
