@@ -134,6 +134,13 @@ class MainFlutterWindow: NSWindow {
         webView.configuration.preferences.isElementFullscreenEnabled = true
       }
       JSPanelUIDelegate.install(on: webView)
+      // Lets Safari's Develop menu inspect and profile the app's pages.
+      if #available(macOS 13.3, *) {
+        webView.isInspectable = true
+      }
+      if ResponsivenessProbe.enabled {
+        ResponsivenessProbe.install(on: webView)
+      }
       if let address = arguments["wordMapsPage"] as? String,
         let page = URL(string: address) {
         WordMapsFileBridge.install(on: webView, page: page)
@@ -608,7 +615,12 @@ final class JSPanelUIDelegate: NSObject, WKUIDelegate {
     completionHandler: @escaping (String?) -> Void
   ) {
     if prompt == "__cupitor_brave_v1__" {
-      completionHandler(BraveMacAdblock.shared.pageQuery(defaultText, frame: frame))
+      let started = CACurrentMediaTime()
+      let reply = BraveMacAdblock.shared.pageQuery(defaultText, frame: frame)
+      if ResponsivenessProbe.enabled {
+        ResponsivenessProbe.noteBraveQuery(CACurrentMediaTime() - started, frame: frame)
+      }
+      completionHandler(reply)
       return
     }
     let alert = NSAlert()
@@ -663,4 +675,150 @@ final class JSPanelUIDelegate: NSObject, WKUIDelegate {
       completion(alert.runModal())
     }
   }
+}
+
+/// Responsiveness diagnostics, off unless the "CupitorProbe" user default is
+/// set (`defaults write <bundle id> CupitorProbe -bool true`). Logs main-thread
+/// stalls, page stalls, click-to-response times, slow click handlers and
+/// ad-block query costs to the system log as "[probe]" lines.
+final class ResponsivenessProbe: NSObject, WKScriptMessageHandler {
+  static let enabled = UserDefaults.standard.bool(forKey: "CupitorProbe")
+  private static var installed = Set<ObjectIdentifier>()
+  private static var braveCount = 0
+  private static var braveSeconds = 0.0
+  private static var braveMax = 0.0
+  private static var lastTick = CACurrentMediaTime()
+  private static var started = false
+
+  static func noteBraveQuery(_ seconds: Double, frame: WKFrameInfo) {
+    braveCount += 1
+    braveSeconds += seconds
+    braveMax = max(braveMax, seconds)
+  }
+
+  static func install(on webView: WKWebView) {
+    startMainThreadMonitor()
+    let content = webView.configuration.userContentController
+    let key = ObjectIdentifier(content)
+    guard !installed.contains(key) else { return }
+    installed.insert(key)
+    content.add(ResponsivenessProbe(), name: "cupitorProbe")
+    content.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+  }
+
+  private static func startMainThreadMonitor() {
+    guard !started else { return }
+    started = true
+    lastTick = CACurrentMediaTime()
+    let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+      let now = CACurrentMediaTime()
+      let late = (now - lastTick - 0.05) * 1000
+      if late > 150 { NSLog("[probe] main-thread stall %.0f ms", late) }
+      lastTick = now
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+      if braveCount > 0 {
+        NSLog("[probe] brave queries %d, total %.0f ms, max %.1f ms", braveCount, braveSeconds * 1000, braveMax * 1000)
+        braveCount = 0; braveSeconds = 0; braveMax = 0
+      }
+    }
+  }
+
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    NSLog("[probe] page %@", String(describing: message.body))
+  }
+
+  private static let script = #"""
+  (function () {
+    if (window.__cupProbe) return; window.__cupProbe = true;
+    var where = location.host + location.pathname;
+    function send(text) { try { webkit.messageHandlers.cupitorProbe.postMessage(where + ' ' + text); } catch (_) {} }
+    var t0 = performance.now();
+    send('navigation start');
+    document.addEventListener('DOMContentLoaded', function () { send('DOMContentLoaded ' + Math.round(performance.now() - t0) + ' ms'); });
+    window.addEventListener('load', function () { send('load ' + Math.round(performance.now() - t0) + ' ms'); });
+    var last = performance.now();
+    setInterval(function () {
+      var now = performance.now(), late = now - last - 50;
+      if (late > 150) send('page stall ' + Math.round(late) + ' ms at ' + Math.round(now - t0) + ' ms');
+      last = now;
+    }, 50);
+    // Time each click/key listener, and name the slowest ones.
+    var add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;
+    var wrapped = new WeakMap();
+    function label(fn, target, type) {
+      var src = String(fn).replace(/\s+/g, ' ').slice(0, 90);
+      var who = target === window ? 'window' : target === document ? 'document' : (target && (target.id || target.className || target.nodeName)) || '?';
+      return type + '@' + String(who).slice(0, 30) + ' ' + (fn.name || '') + ' ' + src;
+    }
+    EventTarget.prototype.addEventListener = function (type, fn, opts) {
+      if (typeof fn === 'function' && /^(click|pointerdown|pointerup|mousedown|mouseup|keydown|touchstart|touchend|focusin|input)$/.test(type)) {
+        var self = this, w = wrapped.get(fn);
+        if (!w) {
+          w = function (e) {
+            var s = performance.now();
+            try { return fn.apply(this, arguments); }
+            finally { var d = performance.now() - s; if (d > 30) send('slow listener ' + Math.round(d) + ' ms: ' + label(fn, self, type)); }
+          };
+          wrapped.set(fn, w);
+        }
+        return add.call(this, type, w, opts);
+      }
+      return add.call(this, type, fn, opts);
+    };
+    EventTarget.prototype.removeEventListener = function (type, fn, opts) {
+      return remove.call(this, type, (typeof fn === 'function' && wrapped.get(fn)) || fn, opts);
+    };
+    // jQuery attaches one shared native handler; time each jQuery handler.
+    function patchJq(jq) {
+      if (!jq || !jq.event || jq.__cupProbe) return;
+      jq.__cupProbe = true;
+      var origAdd = jq.event.add;
+      jq.event.add = function (elem, types, handler, data, selector) {
+        if (typeof handler === 'function' && /click|pointer|mouse|key|touch|change|input/.test(types)) {
+          var h = handler;
+          if (!h.guid) h.guid = jq.guid++;
+          var w = function () {
+            var s = performance.now();
+            try { return h.apply(this, arguments); }
+            finally {
+              var d = performance.now() - s;
+              if (d > 30) send('slow jQuery ' + types + ' on ' + String(selector || (elem && (elem.id || elem.nodeName)) || '?').slice(0, 50) +
+                ' ' + Math.round(d) + ' ms: ' + String(h).replace(/\s+/g, ' ').slice(0, 120));
+            }
+          };
+          w.guid = h.guid;
+          handler = w;
+        }
+        return origAdd.call(this, elem, types, handler, data, selector);
+      };
+    }
+    var jqValue;
+    try {
+      Object.defineProperty(window, 'jQuery', { configurable: true,
+        get: function () { return jqValue; },
+        set: function (v) { jqValue = v; try { patchJq(v); } catch (_) {} } });
+    } catch (_) {}
+    // Input: how late the event reached the page, how long its handlers ran,
+    // and when the next frame was drawn.
+    ['pointerdown', 'click', 'keydown'].forEach(function (type) {
+      window.addEventListener(type, function (e) {
+        var start = performance.now(), queued = start - e.timeStamp;
+        var target = e.target && (e.target.id || e.target.className || e.target.tagName);
+        setTimeout(function () {}, 0);
+        var handlersDone = null;
+        window.addEventListener(type, function done() { handlersDone = performance.now(); }, { once: true });
+        requestAnimationFrame(function () {
+          var painted = performance.now();
+          var handlers = handlersDone ? handlersDone - start : -1;
+          if (queued > 50 || handlers > 50 || painted - start > 100) {
+            send(type + ' on ' + String(target).slice(0, 40) + ': reached page after ' + Math.round(queued) +
+              ' ms, handlers ' + Math.round(handlers) + ' ms, next frame after ' + Math.round(painted - start) + ' ms');
+          }
+        });
+      }, true);
+    });
+  })();
+  """#
 }

@@ -14,6 +14,22 @@ Future<void> installMacFrameScript(String script) async {
   await _channel.invokeMethod<void>('installFrameScript', {'script': script});
 }
 
+/// A WebViewController that, with [playsWithoutTap], lets pages start audio
+/// and video without a tap. WKWebView otherwise blocks such playback, or only
+/// allows it muted. This matches Android's
+/// setMediaPlaybackRequiresUserGesture(false). The setting is fixed when the
+/// web view is created, so it cannot be changed later.
+WebViewController newWebViewController({bool playsWithoutTap = false}) {
+  if (Platform.isMacOS && playsWithoutTap) {
+    return WebViewController.fromPlatformCreationParams(
+      WebKitWebViewControllerCreationParams(
+        mediaTypesRequiringUserAction: const <PlaybackMediaTypes>{},
+      ),
+    );
+  }
+  return WebViewController();
+}
+
 /// macOS: native WKWebView setup webview_flutter has no API for — the HTML
 /// Fullscreen API, and native alert/confirm/prompt panels
 /// (macos/Runner/MainFlutterWindow.swift). Call once per WebViewController,
