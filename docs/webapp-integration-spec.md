@@ -183,9 +183,9 @@ AccountBridge.postMessage(JSON.stringify({ op: 'signIn', request_id: 'acct-1' })
 
 | op | Effect | `ok:true` data | `ok:false` error |
 |---|---|---|---|
-| `signIn` | Native GitHub device-flow dialog (scope `public_repo`); stores the token | `{signed_in:true}` | `cancelled`, `denied`, `expired`, `network`, `busy`, `internal` |
+| `signIn` | Native GitHub device-flow dialog (scope `repo`, so data repos may be private); stores the token | `{signed_in:true}` | `cancelled`, `denied`, `expired`, `network`, `busy`, `internal` |
 | `signOut` | Clears the stored token | `{signed_in:false}` | `internal` |
-| `getStatus` | — | `{signed_in:<bool>}` | — |
+| `getStatus` | — | `{signed_in:<bool>}`, plus `private_repos: <bool or null>` while signed in: whether the sign-in may use private repos (null when GitHub could not be asked) | — |
 | other | — | — | `unknown_op`; unparsable JSON → `bad_json` with `request_id: null` |
 
 Every message gets exactly one ack. `request_id` is echoed; the ack detail is also stored on `window.__cupitorAccountAck` before the dispatch. A sign-in can take as long as GitHub's code is valid (about 15 minutes); the page should wait at least that long before giving up.

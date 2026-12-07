@@ -4,7 +4,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 /// GitHub's OAuth device flow for the "Cupitor" OAuth app: no client secret,
-/// scope `public_repo`, tokens that do not expire. Pure: the HTTP client, the
+/// scope `repo` (data repos may be private), tokens that do not expire. Pure: the HTTP client, the
 /// sleep and the clock are injected so tests run without time or network.
 ///
 /// Flow: [requestCode] → show `userCode`, open `verificationUri` →
@@ -52,7 +52,7 @@ typedef Sleep = Future<void> Function(Duration d);
 
 class GitHubDeviceSignIn {
   static const clientId = 'Ov23linnANScOoh6elAJ';
-  static const scope = 'public_repo';
+  static const scope = 'repo';
   static final codeUrl = Uri.parse('https://github.com/login/device/code');
   static final tokenUrl = Uri.parse('https://github.com/login/oauth/access_token');
   static const _timeout = Duration(seconds: 15);

@@ -537,7 +537,27 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     signOut: () => _setGithubToken(null),
     hasToken: () => _githubToken != null && _githubToken!.isNotEmpty,
     emit: _emitNotifEvent,
+    privateRepos: _githubTokenCanUsePrivateRepos,
   );
+
+  /// Whether the stored GitHub sign-in may use private repos: its scopes
+  /// include `repo`. Sign-ins made before private repos were supported only
+  /// have `public_repo`. Null when GitHub could not be asked.
+  Future<bool?> _githubTokenCanUsePrivateRepos() async {
+    final token = _githubToken;
+    if (token == null || token.isEmpty) return null;
+    try {
+      final response = await http.get(Uri.parse('https://api.github.com/user'), headers: {
+        'Accept': 'application/vnd.github+json',
+        'Authorization': 'Bearer $token',
+      }).timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return null;
+      final scopes = (response.headers['x-oauth-scopes'] ?? '').split(',').map((s) => s.trim());
+      return scopes.contains('repo');
+    } catch (_) {
+      return null;
+    }
+  }
   // Best-effort desktop/web delivery: no OS wake there, so an in-process
   // timer periodically sweeps while the app is open (spec §Platform
   // specifics). Started conditionally in initState.

@@ -105,6 +105,25 @@ void main() {
     expect(lastAck(), {'request_id': 'g2', 'op': 'getStatus', 'ok': true, 'data': {'signed_in': true}});
   });
 
+  test('given a sign-in, getStatus says whether it may use private repos', () async {
+    hasToken = true;
+    AccountBridge withPrivate(Future<bool?> Function() check) => AccountBridge(
+          signIn: () => signIn(),
+          storeToken: (t) async => stored.add(t),
+          signOut: () async {},
+          hasToken: () => hasToken,
+          emit: (e, d) => events.add((e, d)),
+          privateRepos: check,
+        );
+    await withPrivate(() async => false).handle('{"op":"getStatus","request_id":"p1"}');
+    expect(lastAck()['data'], {'signed_in': true, 'private_repos': false});
+    await withPrivate(() async => throw Exception('offline')).handle('{"op":"getStatus","request_id":"p2"}');
+    expect(lastAck()['data'], {'signed_in': true, 'private_repos': null});
+    hasToken = false;
+    await withPrivate(() async => true).handle('{"op":"getStatus","request_id":"p3"}');
+    expect(lastAck()['data'], {'signed_in': false});
+  });
+
   test('bad json and unknown ops are acked, never thrown', () async {
     final bridge = make();
     await bridge.handle('{nope');
