@@ -10,7 +10,9 @@ typedef AccountEmit = void Function(String event, Map<String, Object?> detail);
 /// docs/webapp-integration-spec.md):
 ///   JS → Dart  { op: 'signIn' | 'signOut' | 'getStatus', request_id }
 ///   Dart → JS  CustomEvent 'cupitorAccountAck'
-///              { request_id, op, ok, error?, data?: { signed_in } }
+///              { request_id, op, ok, error?, data?: { signed_in, private_repos? } }
+///   getStatus adds `private_repos` while signed in: whether the sign-in may
+///   use private repos (true/false), or null when that could not be checked.
 /// Mirrors NotifBridge: every dependency is injected, every path acks, and
 /// nothing escapes into the channel. The token itself never crosses.
 class AccountBridge {
@@ -28,6 +30,9 @@ class AccountBridge {
   final bool Function() hasToken;
   final AccountEmit emit;
 
+  /// Whether the stored sign-in may use private repos; null when unknown.
+  final Future<bool?> Function()? privateRepos;
+
   bool _signingIn = false;
 
   /// Bumped by every signOut. A signIn whose token arrives after a signOut
@@ -40,6 +45,7 @@ class AccountBridge {
     required this.signOut,
     required this.hasToken,
     required this.emit,
+    this.privateRepos,
   });
 
   /// A throwing [emit] (e.g. the webview went away) is swallowed: the ack is
@@ -75,7 +81,17 @@ class AccountBridge {
           await signOut();
           _ack(reqId, op, true, data: {'signed_in': false});
         case 'getStatus':
-          _ack(reqId, op, true, data: {'signed_in': hasToken()});
+          final signedIn = hasToken();
+          bool? private;
+          if (signedIn && privateRepos != null) {
+            try {
+              private = await privateRepos!();
+            } catch (_) {}
+          }
+          _ack(reqId, op, true, data: {
+            'signed_in': signedIn,
+            if (signedIn && privateRepos != null) 'private_repos': private,
+          });
         default:
           _ack(reqId, op, false, error: 'unknown_op');
       }

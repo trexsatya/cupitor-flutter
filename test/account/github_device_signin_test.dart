@@ -27,7 +27,7 @@ void main() {
       expect(seen.method, 'POST');
       expect(seen.url.toString(), 'https://github.com/login/device/code');
       expect(seen.headers['Accept'], 'application/json');
-      expect(seen.bodyFields, {'client_id': GitHubDeviceSignIn.clientId, 'scope': 'public_repo'});
+      expect(seen.bodyFields, {'client_id': GitHubDeviceSignIn.clientId, 'scope': 'repo'});
       expect(GitHubDeviceSignIn.clientId, 'Ov23linnANScOoh6elAJ');
       expect(code.deviceCode, 'dc-1');
       expect(code.userCode, 'ABCD-1234');
