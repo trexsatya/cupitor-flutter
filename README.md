@@ -2,6 +2,19 @@
 
 A new Flutter project.
 
+## Tell me about this app
+
+The first time Cupitor starts on a new install, it offers **Tell me about
+this app**. **Ask AI** opens ChatGPT or Claude with a question already
+written, or copies the question for any other AI. The question links to the
+app guide published with the study page
+(`language/skills/cupitor-app-guide/SKILL.md`). **Watch a video** opens the
+video set as `introVideoUrl` (an https link) in cupitor-users' `config.json`;
+without one, the button is hidden. The chat or video loads in the shown tab.
+An install that already has saved tabs is not shown the offer. The same
+choices are always under **Tools → About Cupitor**, which also shows the app
+version (Android and macOS), and under the study page's **?** button.
+
 ## Reading EPUB and DOCX
 
 Use **Tools → Books → Open EPUB / DOCX** to select a local file or download

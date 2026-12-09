@@ -38,6 +38,7 @@ import 'page_loading.dart';
 import 'page_cursor.dart';
 import 'translate_detail.dart';
 import 'ai_prompt.dart';
+import 'about_app.dart';
 import 'youtube_urls.dart';
 import 'youtube_controls.dart';
 import 'frame_script.dart';
@@ -822,6 +823,17 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _findFocusNode.onKeyEvent = _onFindFieldKey;
     WidgetsBinding.instance.addObserver(this);
     _dialogAppLifecycle = DialogAppLifecycleBridge(send: (script) async {
+    // A new install is offered "Tell me about this app" once. Asked first,
+    // before anything saves tabs: saved tabs mark an install used before.
+    SharedPreferences.getInstance().then((prefs) async {
+      if (!await takeFirstLaunchOffer(prefs) || !mounted) return;
+      // Shown once the tree is built; the frame is asked for, as the first
+      // one may already be over.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_offerAboutApp());
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    });
       final ctrl = dialogController;
       if (mounted && ctrl != null) await ctrl.runJavaScript(script);
     });
@@ -5311,6 +5323,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                     const SizedBox(height: 12),
                   ],
                 ),
+                    ListTile(
+                      leading: const Icon(Icons.info_outline),
+                      title: const Text('About Cupitor'),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_offerAboutApp(about: true));
+                      },
+                    ),
               ),
             ],
           ),
@@ -5865,6 +5885,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   void _loadUrl() {
     final url = _normalizeUrl(_urlController.text);
     final uri = Uri.tryParse(url);
+  /// "Tell me about this app": the chosen chat or video loads in the shown
+  /// tab, as if its address had been typed.
+  Future<void> _offerAboutApp({bool about = false}) => showAboutAppDialog(context, about: about, openUrl: (url) {
+        if (!mounted) return;
+        _urlController.text = url.toString();
+        _loadUrl();
+      });
+
     if (uri != null && uri.isAbsolute) {
       _urlController.text = url;
       // Typing an address is acting in the shown tab. The wake is sent ahead

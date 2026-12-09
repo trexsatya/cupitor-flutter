@@ -197,7 +197,13 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val browserChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cupitor/browser")
         browserChannel.setMethodCallHandler { call, result ->
-            if (call.method != "openBrowser") {
+            if (call.method == "appVersion") {
+                // For About Cupitor: the version name and build number.
+                val info = packageManager.getPackageInfo(packageName, 0)
+                val build = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+                    else @Suppress("DEPRECATION") info.versionCode.toLong()
+                result.success(mapOf("version" to (info.versionName ?: ""), "build" to build.toString()))
+            } else if (call.method != "openBrowser") {
                 result.notImplemented()
             } else {
                 val browser = cupitorBrowser ?: CupitorBrowser(
