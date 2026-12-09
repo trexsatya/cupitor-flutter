@@ -104,6 +104,15 @@ class MainFlutterWindow: NSWindow {
         result(nil)
         return
       }
+      if call.method == "appVersion" {
+        // For About Cupitor: the version name and build number.
+        let info = Bundle.main.infoDictionary
+        result([
+          "version": info?["CFBundleShortVersionString"] as? String ?? "",
+          "build": info?["CFBundleVersion"] as? String ?? "",
+        ])
+        return
+      }
       if call.method == "openBrowser" {
         guard let address = call.arguments as? String, let url = URL(string: address) else {
           result(false)

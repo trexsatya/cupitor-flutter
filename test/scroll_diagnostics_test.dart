@@ -87,6 +87,36 @@ void main() {
       expect(js, contains('Suspect the zoom-out, not the scroll container.'));
     });
 
+    // Scrolling is reported to stick after a pinch zoom or fullscreen, so
+    // every drag carries the page-wide state, and those changes are logged
+    // as they happen. (Behaviour checked in a real browser with simulated
+    // drags and a pinch; these guard the parts from being dropped.)
+    test('every drag reports zoom, fullscreen, pop-ups and scroll position',
+        () {
+      final js = scrollDiagnosticsJs(enabled: true, tag: 'main');
+      expect(js, contains("'state scale:'"));
+      expect(js, contains("' fullscreen:'"));
+      expect(js, contains("' dialogs:'"));
+      expect(js, contains("' pageAt:('"));
+    });
+
+    test('logs zoom, fullscreen, pop-up and page-style changes as events', () {
+      final js = scrollDiagnosticsJs(enabled: true, tag: 'main');
+      expect(js, contains("'EVENT zoom '"));
+      expect(js, contains("'EVENT fullscreen change"));
+      expect(js, contains("' opened' : ' closed'"));
+      expect(js, contains("' style changed: \"'"));
+    });
+
+    test('tells a zoomed-in pan, a pinch and an edge apart from a stuck drag',
+        () {
+      final js = scrollDiagnosticsJs(enabled: true, tag: 'main');
+      expect(js, contains('PANNED THE ZOOMED-IN VIEW'));
+      expect(js, contains("'pinch zoomed the page to '"));
+      expect(js, contains("'nothing to scroll that way — '"));
+      expect(js, contains("' sideways'"));
+    });
+
     test('posts under the level the log viewer groups on', () {
       expect(scrollDiagnosticsJs(enabled: true, tag: 'main'),
           contains("postMessage('$kScrollDiagLogLevel|"));

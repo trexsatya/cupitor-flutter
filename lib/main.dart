@@ -38,6 +38,7 @@ import 'page_loading.dart';
 import 'page_cursor.dart';
 import 'translate_detail.dart';
 import 'ai_prompt.dart';
+import 'about_app.dart';
 import 'youtube_urls.dart';
 import 'youtube_controls.dart';
 import 'frame_script.dart';
@@ -624,6 +625,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   int _nextFilmotPlaybackSession = 0;
   final _filmotPlaybackSessions = <String, int>{};
   final _filmotPlaybackStatus = <String, ValueNotifier<String?>>{};
+  final _filmotTraceTimers = <String, Timer>{};
+  final _filmotRuns = <String, FilmotContextRun>{};
   // Persisted list of saved videos. Each entry: {url, title, channel, savedAt}.
   List<Map<String, String>> _savedVideos = [];
   // Channels observed on the currently-loaded filmot page (in-memory only).
@@ -732,6 +735,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _dialog2ErrorNotifiers.clear();
     _dialog2Urls.clear();
     _filmotPlaybackSessions.clear();
+    _filmotRuns.clear();
     for (final status in _filmotPlaybackStatus.values) { status.dispose(); }
     _filmotPlaybackStatus.clear();
     _minimizedDialog2s.clear();
@@ -819,6 +823,17 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   @override
   void initState() {
     super.initState();
+    // A new install is offered "Tell me about this app" once. Asked first,
+    // before anything saves tabs: saved tabs mark an install used before.
+    SharedPreferences.getInstance().then((prefs) async {
+      if (!await takeFirstLaunchOffer(prefs) || !mounted) return;
+      // Shown once the tree is built; the frame is asked for, as the first
+      // one may already be over.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_offerAboutApp());
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    });
     _findFocusNode.onKeyEvent = _onFindFieldKey;
     WidgetsBinding.instance.addObserver(this);
     _dialogAppLifecycle = DialogAppLifecycleBridge(send: (script) async {
@@ -5308,6 +5323,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                         },
                       ),
                     ]),
+                    ListTile(
+                      leading: const Icon(Icons.info_outline),
+                      title: const Text('About Cupitor'),
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        unawaited(_offerAboutApp(about: true));
+                      },
+                    ),
                     const SizedBox(height: 12),
                   ],
                 ),
@@ -5862,6 +5885,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     );
   }
 
+  /// "Tell me about this app": the chosen chat or video loads in the shown
+  /// tab, as if its address had been typed.
+  Future<void> _offerAboutApp({bool about = false}) => showAboutAppDialog(context, about: about, openUrl: (url) {
+        if (!mounted) return;
+        _urlController.text = url.toString();
+        _loadUrl();
+      });
+
   void _loadUrl() {
     final url = _normalizeUrl(_urlController.text);
     final uri = Uri.tryParse(url);
@@ -5955,14 +5986,34 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         onPageStarted: (startedUrl) {
           errorNotifier.value = null;
           _injectYouTubeAdBlocker(dialog2Controller);
-          _clearFilmotPlayback(dialogIdForBridge);
+          if (isFilmotUrl(startedUrl) || _filmotPlaybackSessions.containsKey(dialogIdForBridge)) {
+            _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogIdForBridge] page load started: $startedUrl');
+          }
+          // A Play with context run opens each result's page itself; any
+          // other page ends the run.
+          final run = _filmotRuns[dialogIdForBridge];
+          if (run == null || !run.expects(startedUrl)) {
+            if (run != null) {
+              _showDialog2SnackBar(dialogIdForBridge, 'Play with context stopped because another page opened.');
+            }
+            _clearFilmotPlayback(dialogIdForBridge, reason: 'a new page started loading');
+          }
         },
         onWebResourceError: (error) {
           if (error.isForMainFrame == true) {
             errorNotifier.value = '[${error.errorCode}] ${error.description}\n${error.url ?? ''}';
+            if (_filmotRuns[dialogIdForBridge]?.nextPage != null) {
+              _clearFilmotPlayback(dialogIdForBridge, reason: 'the next result did not load');
+              _showDialog2SnackBar(dialogIdForBridge, 'Play with context stopped: the next result did not load.');
+            }
           }
         },
         onPageFinished: (finishedUrl) {
+          final run = _filmotRuns[dialogIdForBridge];
+          if (run != null && run.expects(finishedUrl)) {
+            run.nextPage = null;
+            unawaited(_runFilmotContextScript(dialogIdForBridge, dialog2Controller, run));
+          }
           _injectFindShortcut(dialog2Controller);
           _injectAdBlocker(dialog2Controller);
           _injectYouTubeAdBlocker(dialog2Controller);
@@ -5971,6 +6022,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
           dialog2Controller.runJavaScript(_autoUnmuteYouTubeJs);
           _injectScrollDiag(dialog2Controller, 'dialog2:$dialogIdForBridge');
           if (isFilmotUrl(finishedUrl)) {
+            _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogIdForBridge] page load finished: $finishedUrl');
             unawaited(_injectFilmotHelper(dialog2Controller));
           }
           if (_isWiktionaryUrl(finishedUrl)) {
@@ -6078,7 +6130,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         _dialog2Urls.remove(dialogId);
         _everMinimizedDialog2s.remove(dialogId); // Clean up tracking state
         _filmotChannelsSeen.remove(dialogId);
-        _clearFilmotPlayback(dialogId, dispose: true);
+        _clearFilmotPlayback(dialogId, dispose: true, reason: 'the pop-up closed');
         _chipPositions.remove(dialogId);
         _dialog2ScaffoldKeys.remove(dialogId);
       }
@@ -6414,7 +6466,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _minimizedDialog2s.remove(dialogId);
     _everMinimizedDialog2s.remove(dialogId);
     _filmotChannelsSeen.remove(dialogId);
-    _clearFilmotPlayback(dialogId, dispose: true);
+    _clearFilmotPlayback(dialogId, dispose: true, reason: 'the pop-up closed');
     _dialog2ScaffoldKeys.remove(dialogId);
     if (mounted) setState(() {});
     _bumpMinimizedVersion();
@@ -6457,8 +6509,53 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     await prefs.setInt('filmotSecondsAfter', after);
   }
 
-  void _clearFilmotPlayback(String dialogId, {bool dispose = false}) {
-    _filmotPlaybackSessions.remove(dialogId);
+  /// Logs what Play with context depends on in the Filmot page every 1.5 s
+  /// while [session] runs and for 20 s after it ends, to Snippet logs under
+  /// [kFilmotTraceLogLevel]. A line is written when something other than the
+  /// playback time changes, and at least every 6 s.
+  void _traceFilmotPlayback(String dialogId, WebViewController controller, int session) {
+    _filmotTraceTimers.remove(dialogId)?.cancel();
+    String? last;
+    var quiet = 0;
+    DateTime? endedAt;
+    var busy = false;
+    _filmotTraceTimers[dialogId] = Timer.periodic(const Duration(milliseconds: 1500), (timer) async {
+      if (busy) return;
+      final running = _filmotPlaybackSessions[dialogId] == session;
+      if (!running) endedAt ??= DateTime.now();
+      if (!mounted || !identical(_dialog2Controllers[dialogId], controller) ||
+          (endedAt != null && DateTime.now().difference(endedAt!) > const Duration(seconds: 20))) {
+        timer.cancel();
+        if (identical(_filmotTraceTimers[dialogId], timer)) _filmotTraceTimers.remove(dialogId);
+        _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] trace ended');
+        return;
+      }
+      busy = true;
+      try {
+        final snap = decodeFilmotReply(await controller.runJavaScriptReturningResult(filmotTraceSnapshotJs)
+            .timeout(const Duration(seconds: 2)));
+        final key = snap == null ? 'none' : jsonEncode({...snap}..remove('time'));
+        if (key != last || ++quiet >= 4) {
+          quiet = 0;
+          last = key;
+          _appendSnippetLog(kFilmotTraceLogLevel,
+              '[$dialogId] ${running ? 'running' : 'after end'} page: ${snap ?? 'no reply'}');
+        }
+      } catch (e) {
+        _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] snapshot failed: $e');
+      } finally {
+        busy = false;
+      }
+    });
+  }
+
+  void _clearFilmotPlayback(String dialogId, {bool dispose = false, String reason = ''}) {
+    _filmotRuns.remove(dialogId);
+    final ended = _filmotPlaybackSessions.remove(dialogId);
+    if (ended != null) {
+      _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] session $ended ended'
+          '${reason.isEmpty ? '' : ': $reason'}');
+    }
     final status = _filmotPlaybackStatus[dialogId];
     if (dispose) {
       _filmotPlaybackStatus.remove(dialogId)?.dispose();
@@ -6468,7 +6565,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   }
 
   Future<void> _stopFilmotContextPlayback(String dialogId, WebViewController controller) async {
-    _clearFilmotPlayback(dialogId);
+    _clearFilmotPlayback(dialogId, reason: 'you pressed stop');
     try {
       await controller.runJavaScript(filmotLookupJavaScript(
         'window.__cupitorFilmotContextPlayback?.stop()',
@@ -6535,23 +6632,41 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     unawaited(_saveFilmotContext(before, after));
     unawaited(_saveFilmotSeconds(unit, secondsBefore, secondsAfter));
     final session = ++_nextFilmotPlaybackSession;
+    final run = FilmotContextRun(session: session, before: before, after: after, unit: unit,
+        secondsBefore: secondsBefore, secondsAfter: secondsAfter);
     _filmotPlaybackSessions[dialogId] = session;
+    _filmotRuns[dialogId] = run;
     _filmotPlaybackStatus[dialogId]?.value = 'Loading captions…';
+    _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] start session $session'
+        ' unit:${unit.name} lines:$before/$after seconds:$secondsBefore/$secondsAfter');
+    _traceFilmotPlayback(dialogId, controller, session);
+    unawaited(controller.runJavaScriptReturningResult(filmotTraceLayoutJs).then((layout) {
+      _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] layout: ${decodeFilmotReply(layout) ?? layout}');
+    }).catchError((Object e) {
+      _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] layout failed: $e');
+    }));
+    await _runFilmotContextScript(dialogId, controller, run);
+  }
+
+  /// Runs the Play with context page script for [run] on the page now loaded:
+  /// at the start, and again on each result page the run opens.
+  Future<void> _runFilmotContextScript(String dialogId, WebViewController controller, FilmotContextRun run) async {
+    bool current() => identical(_filmotRuns[dialogId], run) && _filmotPlaybackSessions[dialogId] == run.session;
     try {
       final scripts = await Future.wait([
         _filmotScripts.load(FilmotScript.capture),
         _filmotScripts.load(FilmotScript.contextPlayback),
       ]);
-      if (_filmotPlaybackSessions[dialogId] != session) return;
+      if (!current()) return;
       final reply = decodeFilmotReply(await controller.runJavaScriptReturningResult(
-        filmotContextPlaybackJavaScript(captureScript: scripts[0], playbackScript: scripts[1], session: session,
-            before: before, after: after, unit: unit, secondsBefore: secondsBefore, secondsAfter: secondsAfter),
+        run.javaScript(captureScript: scripts[0], playbackScript: scripts[1]),
       ).timeout(const Duration(seconds: 5)));
+      _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] script ran, played so far ${run.played}, reply:$reply');
       if (reply?['outsideFilmot'] == true) throw StateError('Open a Filmot search result first.');
       if (reply == null) throw StateError('The Filmot player did not respond.');
     } catch (error) {
-      if (_filmotPlaybackSessions[dialogId] != session) return;
-      _clearFilmotPlayback(dialogId);
+      if (!current()) return;
+      _clearFilmotPlayback(dialogId, reason: 'starting failed');
       _showDialog2SnackBar(dialogId, 'Could not play with context: $error');
     }
   }
@@ -6949,13 +7064,32 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     try { msg = jsonDecode(message) as Map<String, dynamic>; } catch (_) { return; }
     final action = msg['action']?.toString();
     if (action == 'contextPlayback') {
-      if (msg['session'] is! int || _filmotPlaybackSessions[dialogId] != msg['session']) return;
+      final current = msg['session'] is int && _filmotPlaybackSessions[dialogId] == msg['session'];
+      _appendSnippetLog(kFilmotTraceLogLevel, '[$dialogId] ${msg['state']}'
+          ' ${msg['index']}/${msg['total']} range:${msg['start']}-${msg['end']}'
+          ' "${msg['message']}"${current ? '' : ' (ignored: session ${msg['session']} is not the current one)'}');
+      if (!current) return;
       final state = msg['state'];
       final message = msg['message']?.toString() ?? '';
       if (state == 'loading' || state == 'playing') {
         _filmotPlaybackStatus[dialogId]?.value = message;
+      } else if (state == 'advancing') {
+        // The clip is done; open the next result's page. Only a Filmot page:
+        // this message comes from a third-party page.
+        final next = msg['next']?.toString();
+        final run = _filmotRuns[dialogId];
+        final controller = _dialog2Controllers[dialogId];
+        if (run == null || controller == null || next == null || !isFilmotUrl(next)) {
+          _clearFilmotPlayback(dialogId, reason: 'the next result is not a Filmot page: $next');
+          _showDialog2SnackBar(dialogId, 'Play with context stopped: could not open the next result.');
+          return;
+        }
+        run.played = (msg['played'] as num?)?.toInt() ?? run.played;
+        run.nextPage = next;
+        _filmotPlaybackStatus[dialogId]?.value = message;
+        unawaited(controller.loadRequest(Uri.parse(next)));
       } else {
-        _clearFilmotPlayback(dialogId);
+        _clearFilmotPlayback(dialogId, reason: 'the script reported it ended');
         if (message.isNotEmpty) _showDialog2SnackBar(dialogId, message);
       }
     } else if (action == 'channelsSeen') {

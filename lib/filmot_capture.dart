@@ -16,9 +16,11 @@ enum FilmotScript {
 /// Filmot markup changes independently of app releases. Fetch scripts from
 /// the Cupitor repo and keep the last successful copy for transient failures.
 class FilmotScripts {
-  static const _base =
-      'https://raw.githubusercontent.com/trexsatya/cupitor/refs/heads/master/'
-      'frontend/vue3/cupitor-frontend/public/page-scripts/';
+  /// Where the scripts come from. A test build can point this at local
+  /// copies: `--dart-define=FILMOT_SCRIPTS_BASE=http://127.0.0.1:8099/`.
+  static const _base = String.fromEnvironment('FILMOT_SCRIPTS_BASE',
+      defaultValue: 'https://raw.githubusercontent.com/trexsatya/cupitor/refs/heads/master/'
+          'frontend/vue3/cupitor-frontend/public/page-scripts/');
   final _loads = <FilmotScript, Future<String>>{};
 
   Future<String> load(FilmotScript script) async {
