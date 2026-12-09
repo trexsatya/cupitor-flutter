@@ -15,6 +15,12 @@
 ///     and `scrollHeight/clientHeight`, and flags any full-viewport
 ///     fixed/sticky element sitting on top of the touch point.
 ///
+/// Every drag also reports the page-wide state (pinch-zoom scale, the zoomed
+/// view's position, page scroll position, fullscreen, open pop-ups), which way
+/// the finger moved, and whether the box was already at that end. Changes to
+/// zoom, fullscreen, pop-ups and the page's inline style are logged as
+/// `EVENT` lines, so a stuck drag can be matched to what happened before it.
+///
 /// Every listener is registered `passive: true`, so the probe can never
 /// itself change whether the page scrolls. Output goes to `SnippetLogChannel`
 /// at level `scroll`, i.e. into the existing "View snippet logs" screen.
@@ -198,6 +204,52 @@ const String _installer = r'''
 
   var g = null;
 
+  // The page-wide state that can leave scrolling stuck after a pinch zoom,
+  // fullscreen or a pop-up: printed with every drag, so a "did not move"
+  // can be read against it.
+  function modals() {
+    var out = [];
+    try {
+      var open = document.querySelectorAll('dialog[open]');
+      for (var i = 0; i < open.length; i++) {
+        var modal = false;
+        try { modal = open[i].matches(':modal'); } catch (e) {}
+        out.push(desc(open[i]) + (modal ? '(modal)' : ''));
+      }
+    } catch (e) {}
+    return out.length ? out.join(',') : '-';
+  }
+  function state() {
+    var se = document.scrollingElement || document.documentElement;
+    var vv = window.visualViewport;
+    var fs = document.fullscreenElement || document.webkitFullscreenElement;
+    return 'state scale:' + (vv ? vv.scale.toFixed(3) : '?')
+      + ' visualAt:(' + (vv ? Math.round(vv.offsetLeft) + ',' + Math.round(vv.offsetTop) : '?') + ')'
+      + ' pageAt:(' + Math.round(se.scrollLeft) + ',' + Math.round(se.scrollTop) + ')'
+      + ' of ' + se.scrollWidth + 'x' + se.scrollHeight
+      + ' view:' + se.clientWidth + 'x' + se.clientHeight
+      + ' pageOverflow:' + viewportOverflowY()
+      + ' fullscreen:' + (fs ? desc(fs) : '-')
+      + ' dialogs:' + modals();
+  }
+  S.state = state;
+  function vvAt() {
+    var vv = window.visualViewport;
+    return vv ? { s: vv.scale, x: vv.offsetLeft, y: vv.offsetTop } : null;
+  }
+  function pos(el) { return el ? { x: el.scrollLeft, y: el.scrollTop } : null; }
+  function moved(a, b) {
+    return !!(a && b && (Math.abs(a.x - b.x) >= 1 || Math.abs(a.y - b.y) >= 1));
+  }
+  function horizontal(el) {
+    try {
+      if (el === document.body || el === document.documentElement) return false;
+      var ox = getComputedStyle(el).overflowX;
+      return (ox === 'auto' || ox === 'scroll' || ox === 'overlay')
+        && el.scrollWidth > el.clientWidth + 1;
+    } catch (e) { return false; }
+  }
+
   document.addEventListener('touchstart', function (e) {
     if (!S.on) return;
     try {
@@ -207,16 +259,23 @@ const String _installer = r'''
       var el = document.elementFromPoint(x, y);
       var se = document.scrollingElement || document.documentElement;
       var sc = nearestScrollable(el);
+      // A box that only scrolls sideways (a zoomed word map that fits top to
+      // bottom) is invisible to nearestScrollable, which looks up and down.
+      var sx = el;
+      while (sx && !horizontal(sx)) sx = sx.parentElement;
       g = {
-        id: ++S.seq, el: el, y0: y, tid: t.identifier,
-        root0: se.scrollTop, sc: sc, sc0: sc ? sc.scrollTop : null,
-        moves: 0, dy: 0, prevented: false, cancelable: null,
+        id: ++S.seq, el: el, x0: x, y0: y, tid: t.identifier,
+        root0: pos(se), sc: sc, sc0: pos(sc), sx: sx, sx0: pos(sx), vv0: vvAt(),
+        moves: 0, dx: 0, dy: 0, lastX: x, lastY: y, fingers: e.touches ? e.touches.length : 1,
+        prevented: false, cancelable: null,
       };
       // touch id + finger count: a second DOWN for the same id with no UP in
       // between means the host delivered the press twice.
       post('DOWN #' + g.id + ' at (' + x + ',' + y + ') on ' + desc(el)
-        + ' touch:' + t.identifier + ' fingers:' + (e.touches ? e.touches.length : '?')
-        + ' nearestScrollable:' + (sc ? desc(sc) : 'NONE'));
+        + ' touch:' + t.identifier + ' fingers:' + g.fingers
+        + ' nearestScrollable:' + (sc ? desc(sc) : 'NONE')
+        + (sx && sx !== sc ? ' sideways:' + desc(sx) : '')
+        + '\n  ' + state());
     } catch (err) { post('touchstart probe failed: ' + err); }
   }, { capture: true, passive: true });
 
@@ -232,32 +291,73 @@ const String _installer = r'''
     if (!S.on || !g) return;
     g.moves++;
     var t = (e.touches && e.touches[0]) || {};
-    g.dy = Math.max(g.dy, Math.abs((t.clientY || 0) - g.y0));
+    if (e.touches && e.touches.length > g.fingers) g.fingers = e.touches.length;
+    g.lastX = t.clientX || 0;
+    g.lastY = t.clientY || 0;
+    g.dx = Math.max(g.dx, Math.abs(g.lastX - g.x0));
+    g.dy = Math.max(g.dy, Math.abs(g.lastY - g.y0));
     if (e.defaultPrevented) g.prevented = true;
   }, { capture: false, passive: true });
+
+  // Was the box already at the end the drag pushes towards? A finger moving
+  // down scrolls content up, so it can only move a box that is not at its top.
+  function atEdge(el, at, dirX, dirY) {
+    if (!el || !at) return '';
+    var maxX = el.scrollWidth - el.clientWidth, maxY = el.scrollHeight - el.clientHeight;
+    if (Math.abs(dirY) >= Math.abs(dirX)) {
+      if (dirY > 0 && at.y <= 0) return 'already at the top';
+      if (dirY < 0 && at.y >= maxY - 1) return 'already at the bottom';
+    } else {
+      if (dirX > 0 && at.x <= 0) return 'already at the left end';
+      if (dirX < 0 && at.x >= maxX - 1) return 'already at the right end';
+    }
+    return '';
+  }
 
   function end() {
     if (!g) return;
     if (!S.on) { g = null; return; }
     try {
       var se = document.scrollingElement || document.documentElement;
-      var rootMoved = se.scrollTop !== g.root0;
-      var scMoved = !!(g.sc && g.sc.scrollTop !== g.sc0);
+      var rootMoved = moved(g.root0, pos(se));
+      var scMoved = moved(g.sc0, pos(g.sc));
+      var sxMoved = moved(g.sx0, pos(g.sx));
+      var vv1 = vvAt();
+      var zoomed = !!(g.vv0 && vv1 && Math.abs(g.vv0.s - vv1.s) > 0.001);
+      var vvPanned = !zoomed && moved(g.vv0, vv1);
+      var dirX = g.lastX - g.x0, dirY = g.lastY - g.y0;
+      var way = Math.abs(dirY) >= Math.abs(dirX)
+        ? (dirY > 0 ? 'down' : 'up') : (dirX > 0 ? 'right' : 'left');
       var verdict;
       if (g.moves === 0) {
-        verdict = 'NO touchmove reached the page — the host swallowed the drag '
+        verdict = 'NO touchmove reached the page — a tap, or the host swallowed the drag '
           + '(Flutter / platform-view side, not the page)';
-      } else if (g.dy < 8) {
-        verdict = 'finger barely moved (dy=' + g.dy + ') — inconclusive, drag further';
-      } else if (rootMoved || scMoved) {
-        verdict = 'scrolled OK (' + (scMoved ? desc(g.sc) : 'root') + ')';
+      } else if (g.fingers > 1) {
+        verdict = (zoomed ? 'pinch zoomed the page to ' + vv1.s.toFixed(3)
+          : rootMoved || scMoved || sxMoved || vvPanned ? 'two-finger drag moved something'
+          : 'two-finger gesture, nothing moved')
+          + ' (fingers:' + g.fingers + ')';
+      } else if (rootMoved || scMoved || sxMoved) {
+        verdict = 'scrolled OK (' + (scMoved ? desc(g.sc) : sxMoved ? desc(g.sx) + ' sideways' : 'root') + ')';
+      } else if (vvPanned) {
+        verdict = 'PANNED THE ZOOMED-IN VIEW, not the page — the page is pinch-zoomed'
+          + ' (scale ' + vv1.s.toFixed(3) + '); the drag moved the visible part of the'
+          + ' zoomed page instead of scrolling it';
+      } else if (Math.max(g.dx, g.dy) < 8) {
+        // Checked after the moved checks: under a pinch zoom the finger stays
+        // over the same content while the view pans, so dx/dy look tiny.
+        verdict = 'finger barely moved (dx=' + Math.round(g.dx) + ' dy=' + Math.round(g.dy)
+          + ') — inconclusive, drag further';
       } else if (g.prevented) {
         verdict = 'BLOCKED BY PAGE JS — a touchmove handler called preventDefault';
-      } else if (!g.sc) {
+      } else if (atEdge(g.sc || se, g.sc ? g.sc0 : g.root0, dirX, dirY)) {
+        verdict = 'nothing to scroll that way — ' + desc(g.sc || se) + ' was '
+          + atEdge(g.sc || se, g.sc ? g.sc0 : g.root0, dirX, dirY);
+      } else if (!g.sc && !g.sx) {
         verdict = 'BLOCKED BY CSS/LAYOUT — nothing under the finger is scrollable: '
           + 'no ancestor pairs overflow-y auto/scroll with content taller than its box';
       } else {
-        verdict = 'delivered and not prevented, but ' + desc(g.sc)
+        verdict = 'delivered and not prevented, but ' + desc(g.sc || g.sx)
           + ' did not move';
         var vv = window.visualViewport;
         var de = document.documentElement;
@@ -275,16 +375,63 @@ const String _installer = r'''
           verdict += ' — check nested scroll containers / transforms';
         }
       }
-      post('UP   #' + g.id + ' moves:' + g.moves + ' dy:' + g.dy
+      post('UP   #' + g.id + ' moves:' + g.moves + ' way:' + way
+        + ' dx:' + Math.round(g.dx) + ' dy:' + Math.round(g.dy)
         + ' cancelable:' + g.cancelable + ' prevented:' + g.prevented
         + ' rootMoved:' + rootMoved + ' scMoved:' + scMoved
+        + (g.sx && g.sx !== g.sc ? ' sidewaysMoved:' + sxMoved : '')
+        + ' visualMoved:' + vvPanned
         + '\n  => ' + verdict
+        + '\n  ' + state()
         + '\n  chain: ' + chain(g.el));
     } catch (err) { post('touchend probe failed: ' + err); }
     g = null;
   }
   document.addEventListener('touchend', end, { capture: false, passive: true });
   document.addEventListener('touchcancel', end, { capture: false, passive: true });
+
+  // Timeline of the changes that are suspected of leaving scrolling stuck,
+  // so a failed drag can be matched to what happened just before it.
+  // A pinch changes the scale every frame; report only where it settles.
+  var lastScale = window.visualViewport ? window.visualViewport.scale : 1;
+  var zoomTimer = null;
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () {
+      clearTimeout(zoomTimer);
+      zoomTimer = setTimeout(function () {
+        var s = window.visualViewport.scale;
+        if (!S.on || Math.abs(s - lastScale) < 0.01) return;
+        post('EVENT zoom ' + lastScale.toFixed(3) + ' -> ' + s.toFixed(3) + '\n  ' + state());
+        lastScale = s;
+      }, 300);
+    }, { passive: true });
+  }
+  function onFullscreen() {
+    if (S.on) post('EVENT fullscreen change\n  ' + state());
+  }
+  document.addEventListener('fullscreenchange', onFullscreen, { passive: true });
+  document.addEventListener('webkitfullscreenchange', onFullscreen, { passive: true });
+  window.addEventListener('resize', function () {
+    if (S.on) post('EVENT window resized to ' + innerWidth + 'x' + innerHeight + '\n  ' + state());
+  }, { passive: true });
+  try {
+    new MutationObserver(function (records) {
+      if (!S.on) return;
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        if (r.attributeName === 'open' && r.target.tagName === 'DIALOG') {
+          post('EVENT ' + desc(r.target) + (r.target.open ? ' opened' : ' closed')
+            + '\n  ' + state());
+        } else if (r.attributeName === 'style' && (r.target === document.body
+            || r.target === document.documentElement)) {
+          post('EVENT ' + desc(r.target) + ' style changed: "'
+            + String(r.target.getAttribute('style') || '').slice(0, 120) + '"\n  ' + state());
+        }
+      }
+    }).observe(document.documentElement, {
+      attributes: true, subtree: true, attributeFilter: ['open', 'style'],
+    });
+  } catch (e) {}
 
   S.setEnabled = function (on) {
     var was = S.on;
