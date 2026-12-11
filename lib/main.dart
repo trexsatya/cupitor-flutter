@@ -5887,7 +5887,8 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
 
   /// "Tell me about this app": the chosen chat or video loads in the shown
   /// tab, as if its address had been typed.
-  Future<void> _offerAboutApp({bool about = false}) => showAboutAppDialog(context, about: about, openUrl: (url) {
+  Future<void> _offerAboutApp({bool about = false}) =>
+      showAboutAppDialog(context, about: about, familiarLanguage: _familiarLanguage, openUrl: (url) {
         if (!mounted) return;
         _urlController.text = url.toString();
         _loadUrl();

@@ -2,7 +2,8 @@
 // an AI chat explains Cupitor from the app guide published with the study
 // page, or the intro video plays. The video link is `introVideoUrl` in
 // cupitor-users' config.json. The study page offers the same choices in
-// Cupitor help (public/language/about-app.js); keep the prompt the same.
+// Cupitor help (public/language/about-app.js); keep the prompt the same,
+// except that the study page names the reply language in words.
 
 import 'dart:async';
 import 'dart:convert';
@@ -23,8 +24,25 @@ const String kAppGuideUrl =
 /// Set once the first-launch offer has been decided, shown or not.
 const String kAboutAppOfferedPref = 'aboutApp:offered';
 
-String aboutAppPrompt(String guide) => [
+/// The line that tells the AI which language to talk in, chosen as the study
+/// page chooses it: the familiar ("I know well") language when it is not
+/// English, since English is also its default; else the phone's language;
+/// else the AI asks first. Languages are given as codes such as `hi` or
+/// `hi-IN`, which an AI reads.
+String aiReplyLanguageLine({String? familiar, String? locale}) {
+  String primary(String tag) => tag.split(RegExp('[-_]')).first.toLowerCase();
+  bool known(String tag) => RegExp(r'^[a-z]{2,3}$').hasMatch(primary(tag)) && primary(tag) != 'und';
+  final chosen = (familiar ?? '').trim();
+  final device = (locale ?? '').trim();
+  final tag = known(chosen) && primary(chosen) != 'en' ? chosen : (known(device) ? device : '');
+  if (tag.isEmpty) return 'Ask me first which language I prefer you to talk in. Until I answer, use English.';
+  final name = primary(tag) == 'en' ? 'English' : 'the language with the code $tag';
+  return "Talk to me in $name. If you're not sure that's the language I prefer, ask me first.";
+}
+
+String aboutAppPrompt(String guide, {String? familiar, String? locale}) => [
       "I've just started using the Cupitor app. Please tell me what it is for and how to use it.",
+      aiReplyLanguageLine(familiar: familiar, locale: locale),
       '',
       'First read the Cupitor app guide: $guide',
       "If you can't open the link, tell me and I'll attach the guide.",
@@ -116,11 +134,13 @@ Future<void> showAboutAppDialog(
   Future<String>? videoUrl,
   bool about = false,
   Future<String>? version,
+  String? familiarLanguage,
 }) {
   return showDialog<void>(
     context: context,
     builder: (_) => AboutAppDialog(
       openUrl: openUrl,
+      familiarLanguage: familiarLanguage,
       videoUrl: videoUrl ?? fetchIntroVideoUrl(),
       version: about ? (version ?? fetchAppVersionLabel()) : null,
     ),
@@ -128,9 +148,13 @@ Future<void> showAboutAppDialog(
 }
 
 class AboutAppDialog extends StatefulWidget {
-  const AboutAppDialog({super.key, required this.openUrl, required this.videoUrl, this.version});
+  const AboutAppDialog(
+      {super.key, required this.openUrl, required this.videoUrl, this.version, this.familiarLanguage});
 
   final void Function(Uri url) openUrl;
+
+  /// The "I know well" language the study page last reported, if any.
+  final String? familiarLanguage;
   final Future<String> videoUrl;
 
   /// Set when opened from Tools: the dialog is "About Cupitor" and shows it.
@@ -141,7 +165,8 @@ class AboutAppDialog extends StatefulWidget {
 }
 
 class _AboutAppDialogState extends State<AboutAppDialog> {
-  final String _prompt = aboutAppPrompt(kAppGuideUrl);
+  late final String _prompt = aboutAppPrompt(kAppGuideUrl,
+      familiar: widget.familiarLanguage, locale: WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag());
   bool _askingAi = false;
   String _status = '';
 

@@ -17,6 +17,28 @@ void main() {
     expect(prompt, contains('ask me what I want to use it for'));
   });
 
+  group('reply language line', () {
+    String line({String? familiar, String? locale}) =>
+        aboutAppPrompt(kAppGuideUrl, familiar: familiar, locale: locale).split('\n')[1];
+    const talk = "If you're not sure that's the language I prefer, ask me first.";
+    const ask = 'Ask me first which language I prefer you to talk in. Until I answer, use English.';
+
+    test('given a familiar language other than English, then the AI talks in it', () {
+      expect(line(familiar: 'th', locale: 'en-US'), 'Talk to me in the language with the code th. $talk');
+    });
+
+    test('given the familiar language is English or unset, then the phone language decides', () {
+      expect(line(familiar: 'en', locale: 'hi-IN'), 'Talk to me in the language with the code hi-IN. $talk');
+      expect(line(locale: 'en-GB'), 'Talk to me in English. $talk');
+    });
+
+    test('given no usable language, then the AI asks first', () {
+      for (final tag in [null, '', 'und', '1x']) {
+        expect(line(familiar: tag, locale: tag), ask);
+      }
+    });
+  });
+
   test('chat links carry the prompt the way the study page writes them', () {
     final chats = aiChats("It's a test\nline two");
     expect(chats.map((c) => c.name), ['ChatGPT', 'Claude']);
@@ -105,7 +127,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Tell me about this app'), findsNothing);
       expect(opened.single.host, 'claude.ai');
-      expect(opened.single.queryParameters['q'], aboutAppPrompt(kAppGuideUrl));
+      expect(opened.single.queryParameters['q'],
+          aboutAppPrompt(kAppGuideUrl, locale: tester.binding.platformDispatcher.locale.toLanguageTag()));
     });
 
     testWidgets('Copy question puts the prompt on the clipboard', (tester) async {
@@ -122,7 +145,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Copy question for another AI'));
       await tester.pumpAndSettle();
-      expect(copied, aboutAppPrompt(kAppGuideUrl));
+      expect(copied,
+          aboutAppPrompt(kAppGuideUrl, locale: tester.binding.platformDispatcher.locale.toLanguageTag()));
       expect(find.text('Copied. Paste it into any AI chat.'), findsOneWidget);
     });
 
