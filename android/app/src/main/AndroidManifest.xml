@@ -11,7 +11,6 @@
     <!-- Notifications feature (spec §Platform specifics / Android) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <!-- Optional special access for the user's scheduled study-call alarms.
          Without it the same reminder appears as a heads-up notification. -->

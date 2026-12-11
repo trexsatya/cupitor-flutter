@@ -462,7 +462,7 @@ produces a handful of notifications rather than a hundred.
 ### Platform specifics
 
 **Android.** Requires `POST_NOTIFICATIONS` (API 33+) and
-`SCHEDULE_EXACT_ALARM`/`USE_EXACT_ALARM` (API 31+). If exact alarms are denied, fall
+`SCHEDULE_EXACT_ALARM` (API 31+, which the user may grant or deny). If exact alarms are denied, fall
 back to `AndroidScheduleMode.inexactAllowWhileIdle` and report
 `exact_alarms:false`, so the UI can honestly say "timing approximate" instead of
 drifting silently. Notifications carry a per-list group key plus a summary row. A
