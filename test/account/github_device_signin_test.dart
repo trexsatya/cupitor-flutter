@@ -40,8 +40,10 @@ void main() {
     GitHubDeviceSignIn replying(String body, [int status = 200]) =>
         GitHubDeviceSignIn(client: MockClient((_) async => http.Response(body, status)), sleep: (_) async {});
 
-    test('a non-200 reply without an error field is error', () async {
-      await expectLater(replying('nope', 500).requestCode(), fails('error'));
+    test('a non-200 reply without an error field is error; GitHub down (5xx) is network', () async {
+      await expectLater(replying('nope', 422).requestCode(), fails('error'));
+      await expectLater(replying('nope', 500).requestCode(), fails('network'));
+      await expectLater(replying('<html>Unicorn!</html>', 503).requestCode(), fails('network'));
     });
 
     test('a 200 reply with an error field is error', () async {
@@ -183,9 +185,60 @@ void main() {
       expect(w.posts.length, 1);
     });
 
-    test('a thrown client is network', () async {
-      final flow = GitHubDeviceSignIn(client: MockClient((_) async => throw http.ClientException('offline')), sleep: (_) async {});
+    // The user approves in the browser while the phone holds back this app's
+    // network; the first attempts after switching back can fail.
+    test('a failed attempt is tried again, and the approval still arrives', () async {
+      var i = 0;
+      final sleeps = <Duration>[];
+      final replies = <Future<http.Response> Function()>[
+        () async => http.Response('{"error":"authorization_pending"}', 200),
+        () async => throw http.ClientException('Software caused connection abort'),
+        () async => throw TimeoutException('slow'),
+        () async => http.Response('<html>Unicorn!</html>', 503),
+        () async => http.Response('{"access_token":"ghu_ok"}', 200),
+      ];
+      final flow = GitHubDeviceSignIn(
+        client: MockClient((_) => replies[i++]()),
+        sleep: (d) async => sleeps.add(d),
+      );
+      expect(await flow.pollForToken(code), 'ghu_ok');
+      expect(i, 5);
+      // Each failure in a row waits 5 s more; the 503 is the third in a row.
+      expect(sleeps.map((d) => d.inSeconds), [5, 5, 10, 15, 20]);
+    });
+
+    test('failing until the code runs out is network, not expired', () async {
+      var t = DateTime(2026, 1, 1, 12, 0, 0);
+      var posts = 0;
+      final flow = GitHubDeviceSignIn(
+        client: MockClient((_) async { posts++; throw http.ClientException('offline'); }),
+        sleep: (_) async => t = t.add(const Duration(minutes: 4)),
+        now: () => t,
+      );
       await expectLater(flow.pollForToken(code), throwsA(isA<DeviceSignInException>().having((e) => e.code, 'code', 'network')));
+      expect(posts, 3, reason: 'tried at 4, 8 and 12 minutes; the code lasts ~15');
+    });
+
+    test('a reply resets the extra wait; failing then pending until the code runs out is expired', () async {
+      var t = DateTime(2026, 1, 1, 12, 0, 0);
+      var i = 0;
+      final sleeps = <int>[];
+      final flow = GitHubDeviceSignIn(
+        client: MockClient((_) async {
+          i++;
+          if (i == 1) throw http.ClientException('offline');
+          return http.Response('{"error":"authorization_pending"}', 200);
+        }),
+        sleep: (d) async { sleeps.add(d.inSeconds); t = t.add(const Duration(minutes: 5)); },
+        now: () => t,
+      );
+      await expectLater(flow.pollForToken(code), throwsA(isA<DeviceSignInException>().having((e) => e.code, 'code', 'expired')));
+      expect(sleeps, [5, 10, 5]);
+    });
+
+    test('a 4xx page is still an error that ends the wait', () async {
+      final flow = GitHubDeviceSignIn(client: MockClient((_) async => http.Response('nope', 404)), sleep: (_) async {});
+      await expectLater(flow.pollForToken(code), throwsA(isA<DeviceSignInException>().having((e) => e.code, 'code', 'error')));
     });
   });
 }

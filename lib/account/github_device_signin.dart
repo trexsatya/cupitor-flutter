@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show min;
 
 import 'package:http/http.dart' as http;
 
@@ -79,10 +80,11 @@ class GitHubDeviceSignIn {
     try {
       j = jsonDecode(r.body) as Map<String, dynamic>;
     } catch (_) {
-      throw DeviceSignInException('error', 'HTTP ${r.statusCode}');
+      // GitHub having a bad moment answers with a page, not JSON.
+      throw DeviceSignInException(r.statusCode >= 500 ? 'network' : 'error', 'HTTP ${r.statusCode}');
     }
     if (r.statusCode != 200 && j['error'] == null) {
-      throw DeviceSignInException('error', 'HTTP ${r.statusCode}');
+      throw DeviceSignInException(r.statusCode >= 500 ? 'network' : 'error', 'HTTP ${r.statusCode}');
     }
     return j;
   }
@@ -100,20 +102,39 @@ class GitHubDeviceSignIn {
   /// attempt (GitHub rate-limits the first one too), grows it on
   /// `slow_down`, and gives up at `expiresIn`. `cancelled` is checked before
   /// each attempt so a closed dialog stops the loop.
+  ///
+  /// A failed attempt (no connection, a timeout, GitHub briefly down) is
+  /// tried again at the next interval: the code stays valid, and the user is
+  /// often away in the browser approving it while the phone holds back this
+  /// app's network. Each failure in a row waits 5 seconds more, up to 30, as
+  /// RFC 8628 asks; a reply resets it. Only when the code runs out with the
+  /// last attempt still failing is it `network`.
   Future<String> pollForToken(DeviceCode code, {bool Function()? cancelled}) async {
     var interval = code.interval;
-    final deadline = _now().add(code.expiresIn);
+    final until = _now().add(code.expiresIn);
+    DeviceSignInException? lastFailure;
+    var failures = 0;
     while (true) {
       if (cancelled?.call() ?? false) throw const DeviceSignInException('cancelled', 'cancelled');
-      if (_now().isAfter(deadline)) throw const DeviceSignInException('expired', 'the code expired');
-      await _sleep(interval);
+      if (_now().isAfter(until)) throw lastFailure ?? const DeviceSignInException('expired', 'the code expired');
+      await _sleep(interval + Duration(seconds: min(failures * 5, 30)));
       if (cancelled?.call() ?? false) throw const DeviceSignInException('cancelled', 'cancelled');
-      if (_now().isAfter(deadline)) throw const DeviceSignInException('expired', 'the code expired');
-      final j = await _post(tokenUrl, {
-        'client_id': clientId,
-        'device_code': code.deviceCode,
-        'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
-      });
+      if (_now().isAfter(until)) throw lastFailure ?? const DeviceSignInException('expired', 'the code expired');
+      final Map<String, dynamic> j;
+      try {
+        j = await _post(tokenUrl, {
+          'client_id': clientId,
+          'device_code': code.deviceCode,
+          'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
+        });
+        lastFailure = null;
+        failures = 0;
+      } on DeviceSignInException catch (e) {
+        if (e.code != 'network') rethrow;
+        lastFailure = e;
+        failures++;
+        continue;
+      }
       final token = j['access_token'];
       if (token is String && token.isNotEmpty) return token;
       switch (j['error']) {

@@ -56,7 +56,7 @@ class _DeviceSignInDialogState extends State<DeviceSignInDialog> {
       setState(() => _error = switch (e.code) {
             'denied' => 'GitHub sign-in was declined.',
             'expired' => 'The code expired. Try again.',
-            'network' => 'Could not reach GitHub. Check the connection and retry.',
+            'network' => 'Could not reach GitHub. You may be offline, or GitHub is having trouble. Retry.',
             _ => 'Sign-in failed: ${e.message}',
           });
     } catch (e) {
