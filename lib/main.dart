@@ -35,6 +35,7 @@ import 'filmot_context_playback.dart';
 import 'video_note.dart';
 import 'lookup_video_hold.dart';
 import 'page_loading.dart';
+import 'loading_badge.dart';
 import 'page_cursor.dart';
 import 'translate_detail.dart';
 import 'ai_prompt.dart';
@@ -762,6 +763,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _isListeningNotifier.dispose();
     _dialog1FullscreenNotifier.dispose();
     _dialog1ChromeActivity.dispose();
+    _dialog1LoadingNotifier.dispose();
     _dialog1Tts?.stop();
     _dialog1Tts = null;
     // Close any open ML Kit translators in the snippet-bridge pool.
@@ -9791,7 +9793,17 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                       // force-unwrap turned that recovery into a crash.
                       child: dialogController == null
                           ? const SizedBox.shrink()
-                          : pageCursor(WebViewWidget(controller: dialogController!)),
+                          : Stack(fit: StackFit.expand, children: [
+                              pageCursor(WebViewWidget(controller: dialogController!)),
+                              // The page can take several seconds to load;
+                              // without this the dialog looks frozen.
+                              ValueListenableBuilder<bool>(
+                                valueListenable: _dialog1LoadingNotifier,
+                                builder: (_, loading, __) => loading
+                                    ? const LoadingBadge()
+                                    : const SizedBox.shrink(),
+                              ),
+                            ]),
                     ),
             ),
       ),
@@ -11982,7 +11994,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   bool _dialog1Loaded = false;
 
   /// True between dialog1's page starting and finishing (or failing) a load.
-  bool _dialog1Loading = false;
+  /// dialog1 shows "Loading…" over its page while this is true.
+  final ValueNotifier<bool> _dialog1LoadingNotifier = ValueNotifier(false);
+  bool get _dialog1Loading => _dialog1LoadingNotifier.value;
+  set _dialog1Loading(bool loading) => _dialog1LoadingNotifier.value = loading;
 
   /// The current load hit a main-frame error.
   bool _dialog1LoadFailed = false;
@@ -12299,7 +12314,57 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
       setState(() => _showAppBar = false);
     } else {
       _showAppBarWithTimer();
+      _appBarGestureLearned();
     }
+  }
+
+  static const _appBarTipShownPref = 'appBarTipShown';
+  static const _kAppBarTipMax = 3;
+  ScaffoldFeatureController<SnackBar, SnackBarClosedReason>? _appBarTip;
+  // Only the SnackBar on screen can be closed; a queued one waits its turn.
+  bool _appBarTipOnScreen = false;
+
+  /// When the top bar hides by itself, says how to bring it back. Shown at
+  /// most [_kAppBarTipMax] times, and never again once the user has brought
+  /// the bar back with a gesture.
+  Future<void> _maybeShowAppBarTip() async {
+    bool canShow() =>
+        mounted && !_showAppBar && !_webFullscreen && _browserOnTop.value && _appBarTip == null;
+    if (!canShow()) return;
+    final prefs = await SharedPreferences.getInstance();
+    final shown = prefs.getInt(_appBarTipShownPref) ?? 0;
+    if (shown >= _kAppBarTipMax || !mounted || !canShow()) return;
+    _appBarTipOnScreen = false;
+    late final ScaffoldFeatureController<SnackBar, SnackBarClosedReason> tip;
+    tip = _appBarTip = ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(Platform.isAndroid
+          ? 'Top bar hidden. To show it, double-tap an empty spot or pinch with two fingers.'
+          : 'Top bar hidden. To show it, double-click an empty spot.'),
+      duration: const Duration(seconds: 6),
+      onVisible: () {
+        if (!identical(_appBarTip, tip)) return;
+        _appBarTipOnScreen = true;
+        // The bar came back while the tip waited behind another message.
+        if (_showAppBar) _closeAppBarTip();
+      },
+    ));
+    unawaited(prefs.setInt(_appBarTipShownPref, shown + 1));
+    tip.closed.whenComplete(() {
+      if (identical(_appBarTip, tip)) {
+        _appBarTip = null;
+        _appBarTipOnScreen = false;
+      }
+    });
+  }
+
+  void _closeAppBarTip() {
+    if (_appBarTipOnScreen) _appBarTip?.close();
+  }
+
+  void _appBarGestureLearned() {
+    SharedPreferences.getInstance()
+        .then((prefs) => prefs.setInt(_appBarTipShownPref, _kAppBarTipMax))
+        .catchError((_) => false);
   }
 
   void _onPagePointerDown(PointerDownEvent e) {
@@ -12330,6 +12395,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
 
   void _showAppBarWithTimer() {
     setState(() => _showAppBar = true);
+    _closeAppBarTip();
     _scheduleAppBarHide();
   }
 
@@ -12337,7 +12403,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     _appBarTimer?.cancel();
     if (_autoHideAppBar && !_isListening && !_pageToolsOpen && !_urlBarFocused) {
       _appBarTimer = Timer(const Duration(seconds: 10), () {
-        if (mounted) setState(() => _showAppBar = false);
+        if (!mounted || !_showAppBar) return;
+        setState(() => _showAppBar = false);
+        unawaited(_maybeShowAppBarTip());
       });
     }
   }
@@ -12473,6 +12541,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     await _switchToTab(tab);
     if (!mounted || !identical(tab, _activeTab)) return;
     setState(() => _showAppBar = true);
+    _closeAppBarTip();
     // Android: the bar is shown for a tap rather than focused. The new tab's
     // WebView takes the native focus, and the keyboard with it, as it is
     // attached a moment later, and nothing reports when; a field focused
@@ -12989,54 +13058,70 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         IconButton(
           icon: Icon(Icons.open_in_new),
           onPressed: () async {
-            String text = '';
             if (_currentPdfUrl != null && !_isTextView
                 && _pdfSelectedText.isNotEmpty) {
-              text = _pdfSelectedText;
-            } else {
-              const js = '''
-                (function () {
-                  function fromWindow(w) {
-                    try {
-                      var s = w.getSelection().toString().trim();
-                      if (s) return s;
-                      for (var i = 0; i < w.frames.length; i++) {
-                        var found = fromWindow(w.frames[i]);
-                        if (found) return found;
-                      }
-                    } catch (e) {}
-                    return '';
-                  }
-                  var s = fromWindow(window);
-                  if (s) return s;
-                  // A cross-origin reader's selection cannot be read from
-                  // here at all — getSelection() on its window throws, which
-                  // the catch above swallows, and an embedded e-book reader is
-                  // exactly that case. snippet.js keeps the last selection the
-                  // frame agent reported to it, and this is the only route by
-                  // which that text reaches the host.
+              _openDialogWithWebview(_pdfSelectedText);
+              return;
+            }
+            String text = '';
+            const js = '''
+              (function () {
+                function fromWindow(w) {
                   try {
-                    if (window.__cupSelection) {
-                      return String(window.__cupSelection() || '');
+                    var s = w.getSelection().toString().trim();
+                    if (s) return s;
+                    for (var i = 0; i < w.frames.length; i++) {
+                      var found = fromWindow(w.frames[i]);
+                      if (found) return found;
                     }
                   } catch (e) {}
                   return '';
-                })();
-              ''';
-              // Timeout the JS call: if the main WebView's renderer is wedged
-              // (e.g. after a heavy page in a dialog jammed the shared renderer
-              // process), runJavaScriptReturningResult never resolves and the
-              // await blocks here forever — meaning open_in_new appears to do
-              // nothing. Falling back to empty text lets the dialog still open
-              // so the user can use the Reload button to recover.
-              try {
-                final result = await _controller
-                    .runJavaScriptReturningResult(js)
-                    .timeout(const Duration(seconds: 2));
-                text = _decodeJsString(result);
-              } catch (_) {}
+                }
+                var s = fromWindow(window);
+                if (s) return s;
+                // A cross-origin reader's selection cannot be read from
+                // here at all — getSelection() on its window throws, which
+                // the catch above swallows, and an embedded e-book reader is
+                // exactly that case. snippet.js keeps the last selection the
+                // frame agent reported to it, and this is the only route by
+                // which that text reaches the host.
+                try {
+                  if (window.__cupSelection) {
+                    return String(window.__cupSelection() || '');
+                  }
+                } catch (e) {}
+                return '';
+              })();
+            ''';
+            // Timeout the JS call: if the main WebView's renderer is wedged
+            // (e.g. after a heavy page in a dialog jammed the shared renderer
+            // process), runJavaScriptReturningResult never resolves and the
+            // await blocks here forever — meaning open_in_new appears to do
+            // nothing. Falling back to empty text leaves the study page open
+            // so the user can use the Reload button to recover.
+            final read = _controller
+                .runJavaScriptReturningResult(js)
+                .timeout(const Duration(seconds: 2))
+                .then(_decodeJsString, onError: (_) => '');
+            // The read usually answers in a few milliseconds. When it is slow,
+            // show the study page now and search once the selection arrives:
+            // a button that does nothing for 2 s looks broken.
+            var shownEarly = false;
+            try {
+              text = await read.timeout(const Duration(milliseconds: 150));
+            } on TimeoutException {
+              shownEarly = true;
+              if (dialogController == null) {
+                _openDialogWithWebview('');
+              } else {
+                _showDialog1();
+              }
+              text = await read;
             }
-            _openDialogWithWebview(text);
+            if (!mounted) return;
+            // A study page the user closed while the selection was read stays
+            // closed; it still searches for the selection.
+            _openDialogWithWebview(text, show: !shownEarly || _dialog1Visible);
           },
         ),
       ],
