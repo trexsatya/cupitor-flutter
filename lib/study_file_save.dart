@@ -14,8 +14,26 @@ class StudyFileSaveRequest {
   final String fileName;
   final String text;
 
-  /// Larger than any file the page hands over for an AI chat.
-  static const maxBytes = 5 * 1000 * 1000;
+  /// The most text one save may carry. Device data backups hold card
+  /// pictures, so this is well above any file for an AI chat.
+  static const maxBytes = 50 * 1000 * 1000;
+
+  /// The page asks how much one save may carry: `{"id": "…", "op": "limits"}`.
+  /// Returns the script that answers it, or null when [message] is not
+  /// that question. Apps before this answer nothing, and the page then
+  /// assumes the old limit of 5 MB.
+  static String? limitsReplyScript(String message) {
+    Object? body;
+    try {
+      body = jsonDecode(message);
+    } catch (_) {
+      return null;
+    }
+    if (body is! Map || body['op'] != 'limits') return null;
+    final id = body['id'];
+    if (id is! String || id.isEmpty || id.length > 64) return null;
+    return 'window.cupitorFileSaveLimit && window.cupitorFileSaveLimit(${jsonEncode(id)}, $maxBytes)';
+  }
 
   /// The request in [message], or null when it is not a usable one.
   static StudyFileSaveRequest? parse(String message) {

@@ -4876,6 +4876,14 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   /// and tells the page how it went.
   Future<void> _handleStudyFileSave(WebViewController ctrl, String message) async {
     if (!mounted || !identical(ctrl, dialogController)) return;
+    // The limits question is short; a save can be megabytes, so don't decode it twice.
+    final limits = message.length < 256 ? StudyFileSaveRequest.limitsReplyScript(message) : null;
+    if (limits != null) {
+      try {
+        await ctrl.runJavaScript(limits);
+      } catch (_) {}
+      return;
+    }
     final request = StudyFileSaveRequest.parse(message);
     if (request == null) return;
     // Only the study page itself may ask.

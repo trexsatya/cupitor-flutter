@@ -42,4 +42,13 @@ void main() {
     expect(request.replyScript('saved'),
         r'window.cupitorFileSaved && window.cupitorFileSaved("a\"b", "saved")');
   });
+
+  test('the page can ask how much one save may carry', () {
+    expect(StudyFileSaveRequest.limitsReplyScript(message({'id': 'q1', 'op': 'limits'})),
+        'window.cupitorFileSaveLimit && window.cupitorFileSaveLimit("q1", ${StudyFileSaveRequest.maxBytes})');
+    expect(StudyFileSaveRequest.maxBytes, greaterThanOrEqualTo(50 * 1000 * 1000));
+    for (final other in ['not json', message({'op': 'limits'}), message({'id': '1', 'name': 'a', 'text': 'b'})]) {
+      expect(StudyFileSaveRequest.limitsReplyScript(other), isNull);
+    }
+  });
 }
