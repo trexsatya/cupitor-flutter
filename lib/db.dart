@@ -1188,6 +1188,32 @@ class CupitorDb {
     return out;
   }
 
+  /// Link rows (a URL that is not an image) for every tagged sentence on a
+  /// page, keyed by the sentence's DB id, oldest first.
+  Future<Map<int, List<MediaRow>>> linkMediaByDbidForPage({
+    required int profileId,
+    required String surface,
+    required String locator,
+  }) async {
+    final db = await _open();
+    if (db == null) return const {};
+    final rows = await db.rawQuery('''
+      SELECT sm.*
+      FROM sentence_media sm
+      JOIN sentences s ON s.id = sm.sentence_id
+      JOIN pages p ON p.id = s.page_id
+      WHERE s.profile_id = ? AND p.surface = ? AND p.locator = ?
+        AND sm.url IS NOT NULL AND sm.url != '' AND sm.kind != 'image'
+      ORDER BY sm.sentence_id, sm.created_at ASC, sm.id ASC
+    ''', [profileId, surface, locator]);
+    final out = <int, List<MediaRow>>{};
+    for (final r in rows) {
+      final row = MediaRow.fromMap(r);
+      (out[row.sentenceId] ??= <MediaRow>[]).add(row);
+    }
+    return out;
+  }
+
   // ── Playlists ────────────────────────────────────────────────────
   // User-created lists of captured EPUB sentences. Delivered to the
   // language WebView (dialog1) as manual-card decks. Items snapshot

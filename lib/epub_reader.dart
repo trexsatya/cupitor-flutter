@@ -28,6 +28,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:xml/xml.dart' as xml;
@@ -46,6 +47,7 @@ import 'tag_browser.dart';
 import 'tag_capture.dart';
 import 'tag_filter.dart';
 import 'media_store.dart';
+import 'tag_media.dart';
 import 'tag_settings.dart';
 import 'text_transform.dart';
 import 'mac_webview.dart';
@@ -1152,6 +1154,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
   bool _tagMasksVisible = false;
   bool _tagTransformsEnabled = true;
   bool _tagShowMaskImages = false;
+  TagMediaMode _tagMediaMode = TagMediaMode.replace;
   Completer<ExtendResult>? _pendingTagExtend;
 
   String? _pendingReferenceFragment;
@@ -1452,6 +1455,9 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
           // chapters that don't scroll.
           _toggleChromeVisibility();
           break;
+        case 'openLink':
+          _openChipLink(env['url'] as String?);
+          break;
         case 'findCount':
           if (mounted) setState(() => _findCount = (env['count'] as num?)?.toInt() ?? 0);
           break;
@@ -1560,6 +1566,14 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
       // Transformed text: dotted underline so it reads as "differs from
       // source". Original text is preserved on data-cupitor-orig and
       // surfaced via the title attribute.
+      // "After the sentence" mode: picture and links sit under the text.
+      '.cupitor-mask.cupitor-mask-after{display:block;background:none;' +
+      'font-style:normal;padding:0;margin:4px 0;}' +
+      '.cupitor-links{display:block;margin:2px 0;}' +
+      '.cupitor-link{display:inline-block;margin:2px 4px 2px 0;padding:1px 8px;' +
+      'border-radius:10px;border:1px solid rgba(0,120,215,0.6);' +
+      'font-size:0.8em;font-style:normal;text-decoration:none;' +
+      'word-break:break-all;}' +
       '.cupitor-xform{border-bottom:1px dotted rgba(0,120,215,0.75);}' +
       // Small leading marker showing which media kinds are attached to a
       // tagged sentence. Rendered via a data attribute so we can update
@@ -1828,24 +1842,35 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
   // active, groups whose tagIds don't intersect the filter are skipped
   // — so masking respects "show only these tags" semantics. Returns
   // null when no eligible group on the span carries a mask.
-  // A group has "maskover content" if either it has explicit mask
-  // text OR the user turned on "Show maskover pictures" and this
-  // group's sentence carries an image attachment. Both are treated
-  // identically by the injection pipeline — a picture stands in for
-  // the text when there is no text to stand behind.
+  // Replacements (the text typed in the sheet's Replacement field) show
+  // while masksVisible. Pictures and links show while the "Show pictures
+  // and links" switch is on, whether or not replacements are shown. A
+  // group takes part in the run logic when it has either.
+  function overlaysOn() {
+    return masksVisible || !!window.__cupitorShowMaskImages;
+  }
+  function mediaOf(g) {
+    var out = { img: null, links: [] };
+    if (!g || !window.__cupitorShowMaskImages) return out;
+    if (window.__cupitorMediaImages && window.__cupitorMediaImages[g.id]) {
+      out.img = window.__cupitorMediaImages[g.id];
+    }
+    var l = window.__cupitorMediaLinks && window.__cupitorMediaLinks[g.id];
+    if (l && l.length) out.links = l;
+    return out;
+  }
   function hasMaskContent(g) {
     if (!g) return false;
-    if (g.mask) return true;
-    if (window.__cupitorShowMaskImages
-        && window.__cupitorMediaImages
-        && window.__cupitorMediaImages[g.id]) {
-      return true;
-    }
-    return false;
+    if (masksVisible && g.mask) return true;
+    var m = mediaOf(g);
+    return !!m.img || m.links.length > 0;
   }
   function winningMaskDbid(el) {
     var ids = spanDbids(el);
-    var bestId = null, bestLen = -1;
+    // A group whose replacement is shown wins over one that only has
+    // pictures or links, so a link never hides another group's
+    // replacement. Within the same kind, the longest group wins.
+    var bestId = null, bestLen = -1, bestRank = -1;
     for (var i = 0; i < ids.length; i++) {
       var g = tagSets[ids[i]];
       if (!hasMaskContent(g)) continue;
@@ -1857,7 +1882,10 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
         if (!anyMatch) continue;
       }
       var len = g.to - g.from + 1;
-      if (len > bestLen) { bestLen = len; bestId = ids[i]; }
+      var rank = (masksVisible && g.mask) ? 1 : 0;
+      if (rank > bestRank || (rank === bestRank && len > bestLen)) {
+        bestRank = rank; bestLen = len; bestId = ids[i];
+      }
     }
     return bestId;
   }
@@ -2050,6 +2078,9 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
   window.__cupitorOnEpubSentenceTap = function(ev) {
     ensureStyles();
     var tgt = ev.target;
+    // A link chip opens its link (see the click handler below); it is
+    // never a tap on the sentence.
+    if (tgt && tgt.closest && tgt.closest('a.cupitor-link')) return;
     var span = tgt && tgt.closest && tgt.closest('.cup-sent');
     // Tapping the visible mask should behave like tapping the hidden
     // .cup-sent it replaces — otherwise capture-mode taps on masked
@@ -2200,7 +2231,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
       if (tagSets[id]) unstampGroup(id);
       registerTagSet(id, tagIds, colors, st.from, st.to, mask || '');
       stampGroup(id);
-      if (masksVisible) refreshAllMaskInjections();
+      if (overlaysOn()) refreshAllMaskInjections();
     }
     st = { from: -1, to: -1, sid: null };
   };
@@ -2345,7 +2376,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
       }
       unmatched = stillUnmatched;
     }
-    if (masksVisible) refreshAllMaskInjections();
+    if (overlaysOn()) refreshAllMaskInjections();
     if (window.SnippetLogChannel) {
       window.SnippetLogChannel.postMessage(
         '[tagging-epub] rehydrate matched=' + matched + '/' + rehydrated.length
@@ -2386,7 +2417,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
     if (isNaN(id)) return;
     if (tagSets[id]) {
       unstampGroup(id);
-      if (masksVisible) refreshAllMaskInjections();
+      if (overlaysOn()) refreshAllMaskInjections();
     }
   };
   window.__cupitorApplyFilter = function(json) {
@@ -2403,7 +2434,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
     }
     // Re-layout masks so a filtered-out group no longer wins the mask
     // run for spans where a filter-matching shorter group exists.
-    if (masksVisible) refreshAllMaskInjections();
+    if (overlaysOn()) refreshAllMaskInjections();
     // Include .cupitor-mask: when masks are visible the original .cup-sent
     // is display:none, so the mask span is what the user sees and the
     // filter must drive its fade state via its own data-cupitor-tagids.
@@ -2442,7 +2473,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
   // their own mask injected.
   function refreshAllMaskInjections() {
     clearAllMaskInjections();
-    if (!masksVisible) return;
+    if (!overlaysOn()) return;
     var all = document.querySelectorAll('.cup-sent');
     var runStart = -1, runDbid = null;
     function injectRun(start, end, winningDbid) {
@@ -2450,35 +2481,82 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
       var g = tagSets[winningDbid];
       if (!hasMaskContent(g)) return;
       var firstEl = all[start], lastEl = all[end];
-      var maskEl = document.createElement('span');
-      maskEl.className = 'cupitor-mask';
-      maskEl.setAttribute('data-cupitor-dbid', String(winningDbid));
+      var cueOn = masksVisible && !!g.mask;
+      var media = mediaOf(g);
+      var hasMedia = !!media.img || media.links.length > 0;
+      var addMode = window.__cupitorMediaMode === 'add';
+      // A link cannot stand in for a sentence: only a picture or a shown
+      // replacement hides it. Links alone always follow the sentence.
+      var replacePicture = !addMode && !!media.img;
+      var hide = cueOn || replacePicture;
+      if (!hide && !hasMedia) return;
       var tagIds = firstEl.getAttribute('data-cupitor-tagids') || '';
-      if (tagIds) maskEl.setAttribute('data-cupitor-tagids', tagIds);
       var bg = firstEl.style.backgroundColor;
-      if (bg) maskEl.style.backgroundColor = bg;
-      // Image maskover: when the toggle is on and the winning group's
-      // sentence has an image attached (URL or local data URL, pushed
-      // into window.__cupitorMediaImages), render the image in place
-      // of the text mask so the user sees the picture "cover" instead.
-      var imgSrc = (window.__cupitorShowMaskImages && window.__cupitorMediaImages)
-          ? window.__cupitorMediaImages[winningDbid] : null;
-      if (imgSrc) {
+      function makeEl(tag, after) {
+        var el = document.createElement(tag);
+        el.className = 'cupitor-mask' + (after ? ' cupitor-mask-after' : '');
+        el.setAttribute('data-cupitor-dbid', String(winningDbid));
+        if (tagIds) el.setAttribute('data-cupitor-tagids', tagIds);
+        if (bg && !after) el.style.backgroundColor = bg;
+        return el;
+      }
+      function addPicture(el) {
         var img = document.createElement('img');
         img.className = 'cupitor-mask-image';
-        img.src = imgSrc;
-        img.alt = g.mask || '';
-        maskEl.appendChild(img);
+        img.src = media.img;
+        img.alt = cueOn ? g.mask : '';
+        el.appendChild(img);
+      }
+      function addLinks(el) {
+        if (!media.links.length) return;
+        var box = document.createElement('span');
+        box.className = 'cupitor-links';
+        for (var k = 0; k < media.links.length; k++) {
+          var lk = media.links[k];
+          if (!lk || !/^https?:/i.test(lk.url || '')) continue;
+          var a = document.createElement('a');
+          a.className = 'cupitor-link';
+          a.setAttribute('href', lk.url);
+          a.textContent = lk.label || lk.url;
+          box.appendChild(a);
+        }
+        if (box.firstChild) el.appendChild(box);
+      }
+      var anchorNode = lastEl;
+      function place(el, key) {
+        anchorNode.parentNode.insertBefore(el, anchorNode.nextSibling);
+        anchorNode = el;
+        maskInjections[winningDbid + ':' + start + '-' + end + key] = {
+          el: el, runFrom: start, runTo: end, dbid: winningDbid,
+        };
+      }
+      if (replacePicture) {
+        // "Instead of the sentence" with a picture: the picture (alt = the
+        // shown replacement), then the link chips.
+        var rEl = makeEl('span', false);
+        addPicture(rEl);
+        addLinks(rEl);
+        place(rEl, '');
       } else {
-        maskEl.textContent = g.mask;
+        if (cueOn) {
+          var cEl = makeEl('span', false);
+          cEl.textContent = g.mask;
+          place(cEl, '');
+        }
+        if (hasMedia) {
+          // Add mode: picture and links follow the sentence(s) (or the
+          // replacement text that stands for them).
+          var mEl = makeEl('div', true);
+          if (media.img) addPicture(mEl);
+          addLinks(mEl);
+          place(mEl, ':media');
+        }
       }
-      lastEl.parentNode.insertBefore(maskEl, lastEl.nextSibling);
-      for (var i = start; i <= end; i++) {
-        all[i].classList.add('cupitor-masked-out');
+      if (hide) {
+        for (var i = start; i <= end; i++) {
+          all[i].classList.add('cupitor-masked-out');
+        }
       }
-      maskInjections[winningDbid + ':' + start + '-' + end] = {
-        el: maskEl, runFrom: start, runTo: end, dbid: winningDbid,
-      };
     }
     for (var i = 0; i < all.length; i++) {
       var w = winningMaskDbid(all[i]);
@@ -2541,7 +2619,18 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
   document.addEventListener('mouseup', lpEnd);
   document.addEventListener('mouseleave', lpEnd);
   document.addEventListener('click', function(e) {
-    if (lpFired) { e.preventDefault(); e.stopPropagation(); lpFired = false; }
+    if (lpFired) { e.preventDefault(); e.stopPropagation(); lpFired = false; return; }
+    // A link chip opens in the system browser. The page itself never
+    // navigates, and the tap is not a lookup or a capture.
+    var chip = e.target && e.target.closest && e.target.closest('a.cupitor-link');
+    if (!chip) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    var url = chip.getAttribute('href') || '';
+    if (/^https?:/i.test(url) && window.CupEpub) {
+      window.CupEpub.postMessage(JSON.stringify({ type: 'openLink', url: url }));
+    }
   }, true);
 })();
 ''';
@@ -2559,12 +2648,15 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
     // profile-scoping pattern used by ProfileService.masksKey.
     final xformOn = prefs.getBool('tagXformEnabled:epub:$id') ?? true;
     final maskImgs = prefs.getBool('tagMaskImages:epub:$id') ?? false;
+    final mediaMode =
+        parseTagMediaMode(prefs.getString(tagMediaModeKey('epub', id)));
     if (!mounted) return;
     setState(() {
       _tagFilterTagIds = parsed;
       _tagMasksVisible = masks;
       _tagTransformsEnabled = xformOn;
       _tagShowMaskImages = maskImgs;
+      _tagMediaMode = mediaMode;
     });
   }
 
@@ -2613,7 +2705,8 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
       // Push the mask-image toggle before rehydrate so the very first
       // mask injection lands with the right mode.
       await _controller?.runJavaScript(
-        'window.__cupitorShowMaskImages = $_tagShowMaskImages;',
+        'window.__cupitorShowMaskImages = $_tagShowMaskImages;'
+        "window.__cupitorMediaMode = '${_tagMediaMode.wire}';",
       );
       JsLogSink.add(
         'log',
@@ -2646,52 +2739,68 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
           'window.__cupitorApplyTags && window.__cupitorApplyTags(${jsonEncode(json)});',
         );
       }
-      // Build the sentence_id → image src map for the "show maskover
-      // pictures" toggle. URL rows use the URL directly; local files
-      // are base64-encoded into a data URL so the WebView (which sees
-      // a fake cupitor-epub:// base) can render them without a bridge.
-      // Cap the encoded size per image so a huge attachment doesn't
-      // eat the JS payload; oversize images are dropped silently and
-      // the mask falls back to text.
-      try {
-        final imgs = await CupitorDb.instance.imageMediaByDbidForPage(
-          profileId: ProfileService.currentId,
-          surface: 'epub',
-          locator: _tagLocator,
-        );
-        final payload = <String, String>{};
-        for (final entry in imgs.entries) {
-          final m = entry.value;
-          if (m.isUrl && (m.url ?? '').isNotEmpty) {
-            payload[entry.key.toString()] = m.url!;
-            continue;
-          }
-          final ext = _extOfFilename(m.filename);
-          final file = await MediaStore.instance.resolve(m.sha1, extension: ext);
-          if (file == null) continue;
-          try {
-            final size = await file.length();
-            if (size > 2 * 1024 * 1024) continue; // skip > 2 MB
-            final bytes = await file.readAsBytes();
-            final mime = m.mimeType ?? _mimeForExt(ext);
-            payload[entry.key.toString()] = 'data:$mime;base64,${base64Encode(bytes)}';
-          } catch (_) { /* skip unreadable file */ }
-        }
-        await _controller?.runJavaScript(
-          'window.__cupitorMediaImages = ${jsonEncode(payload)};',
-        );
-      } catch (_) { /* image maskover is a soft dependency */ }
+      await _pushEpubTagMedia();
       if (_tagFilterTagIds.isNotEmpty) {
         await _controller?.runJavaScript(
           "window.__cupitorApplyFilter && window.__cupitorApplyFilter(${jsonEncode(jsonEncode(_tagFilterTagIds.toList()))});",
         );
       }
-      if (_tagMasksVisible) {
-        await _controller?.runJavaScript(
-          'window.__cupitorSetMasksVisible && window.__cupitorSetMasksVisible(true);',
-        );
-      }
+      // Always sent, even when off: the page keeps its helpers across a
+      // profile switch, so the previous profile's setting would linger.
+      await _controller?.runJavaScript(
+        'window.__cupitorSetMasksVisible && window.__cupitorSetMasksVisible($_tagMasksVisible);',
+      );
     } catch (_) {}
+  }
+
+  /// Sends this chapter's tagged-sentence pictures and links to the page.
+  /// The caller re-renders the replacements afterwards.
+  Future<void> _pushEpubTagMedia() async {
+    // Build the sentence_id → image src map for "Show pictures and
+    // links". URL rows use the URL directly; local files
+    // are base64-encoded into a data URL so the WebView (which sees
+    // a fake cupitor-epub:// base) can render them without a bridge.
+    // Cap the encoded size per image so a huge attachment doesn't
+    // eat the JS payload; oversize images are dropped silently and
+    // a replacement, if shown, takes its place.
+    try {
+      final imgs = await CupitorDb.instance.imageMediaByDbidForPage(
+        profileId: ProfileService.currentId,
+        surface: 'epub',
+        locator: _tagLocator,
+      );
+      final payload = <String, String>{};
+      for (final entry in imgs.entries) {
+        final m = entry.value;
+        if (m.isUrl && (m.url ?? '').isNotEmpty) {
+          payload[entry.key.toString()] = m.url!;
+          continue;
+        }
+        final ext = _extOfFilename(m.filename);
+        final file = await MediaStore.instance.resolve(m.sha1, extension: ext);
+        if (file == null) continue;
+        try {
+          final size = await file.length();
+          if (size > 2 * 1024 * 1024) continue; // skip > 2 MB
+          final bytes = await file.readAsBytes();
+          final mime = m.mimeType ?? _mimeForExt(ext);
+          payload[entry.key.toString()] = 'data:$mime;base64,${base64Encode(bytes)}';
+        } catch (_) { /* skip unreadable file */ }
+      }
+      await _controller?.runJavaScript(
+        'window.__cupitorMediaImages = ${jsonEncode(payload)};',
+      );
+    } catch (_) { /* pictures are a soft dependency */ }
+    try {
+      final links = await CupitorDb.instance.linkMediaByDbidForPage(
+        profileId: ProfileService.currentId,
+        surface: 'epub',
+        locator: _tagLocator,
+      );
+      await _controller?.runJavaScript(
+        'window.__cupitorMediaLinks = ${jsonEncode(buildMediaLinksPayload(links))};',
+      );
+    } catch (_) { /* links are a soft dependency */ }
   }
 
   static String _extOfFilename(String name) {
@@ -3075,6 +3184,26 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
     await p.setBool('tagMaskImages:epub:${ProfileService.currentId}', active);
   }
 
+  Future<void> _setEpubMediaMode(TagMediaMode mode) async {
+    setState(() => _tagMediaMode = mode);
+    await _controller?.runJavaScript(
+      "window.__cupitorMediaMode = '${mode.wire}';"
+      'window.__cupitorRefreshMaskInjections && window.__cupitorRefreshMaskInjections();',
+    );
+    final p = await SharedPreferences.getInstance();
+    await p.setString(tagMediaModeKey('epub', ProfileService.currentId), mode.wire);
+  }
+
+  /// A link chip was tapped in the page. Only web addresses leave the app,
+  /// and they open in the system browser.
+  Future<void> _openChipLink(String? url) async {
+    if (!isOpenableWebUrl(url)) return;
+    try {
+      await launchUrl(Uri.parse(url!.trim()),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
   void _openEpubTagBrowser() {
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => TagBrowserScreen(
@@ -3195,6 +3324,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
         transformsEnabled: _tagTransformsEnabled,
         showMaskImages: _tagShowMaskImages,
         showMaskImagesOption: true,
+        mediaMode: _tagMediaMode,
         playlistChipVisible: _playlistChipVisible,
         showPlaylistSection: true,
       ),
@@ -3203,6 +3333,7 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
         onSetMasksVisible: (v) => _setEpubMasksVisible(v),
         onSetTransformsEnabled: (v) => _setEpubTransformsEnabled(v),
         onSetShowMaskImages: (v) => _setEpubShowMaskImages(v),
+        onSetMediaMode: _setEpubMediaMode,
         onSetPlaylistChipVisible: (v) {
           if (v != _playlistChipVisible) _togglePlaylistChipVisibility();
         },
@@ -3323,6 +3454,9 @@ class _EpubReaderScreenState extends State<EpubReaderScreen> {
           .map((t) => t.color)
           .toList();
       final tagIdsCsv = res.tagIds.join(',');
+      // Pictures and links attached in the sheet show at once: commit
+      // re-renders the replacements with the fresh media.
+      if (dbid != null) await _pushEpubTagMedia();
       await _controller?.runJavaScript(
         "window.__cupitorCommitTags && window.__cupitorCommitTags('$sid', ${dbid ?? 'null'}, ${jsonEncode(jsonEncode(colors))}, ${jsonEncode(tagIdsCsv)}, ${jsonEncode(res.mask)});",
       );

@@ -244,7 +244,7 @@ class _TagBrowserScreenState extends State<TagBrowserScreen> {
             TextField(
               controller: _searchCtrl,
               decoration: const InputDecoration(
-                hintText: 'Search text, mask, or page title…',
+                hintText: 'Search text, replacement, or page title…',
                 prefixIcon: Icon(Icons.search, size: 18),
                 isDense: true,
                 border: OutlineInputBorder(),
@@ -513,7 +513,7 @@ class _PageGroup extends StatelessWidget {
                     ),
                     IconButton(
                       icon: const Icon(Icons.edit_outlined, size: 20),
-                      tooltip: 'Edit tags / mask',
+                      tooltip: 'Edit tags / replacement',
                       onPressed: () => onLongPressRow(r),
                     ),
                     IconButton(

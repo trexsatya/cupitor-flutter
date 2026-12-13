@@ -1083,6 +1083,11 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
     final text = _text.trim();
     if (text.isEmpty) return;
     setState(() => _sendingToPlaylist = true);
+    // The send opens the webapp dialog over this sheet. Take hold of the
+    // sheet's own route now, so that after the send we close the sheet and
+    // not whatever is on top.
+    final nav = Navigator.of(context);
+    final route = ModalRoute.of(context);
     String? message;
     try {
       message = await send(text);
@@ -1096,7 +1101,13 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
     // after successful delivery; keep it open when there is an error so
     // the user can retry without losing their edits.
     if (message == null) {
-      Navigator.of(context).pop();
+      if (route == null || !route.isActive) {
+        setState(() => _sendingToPlaylist = false);
+      } else if (route.isCurrent) {
+        nav.pop();
+      } else {
+        nav.removeRoute(route);
+      }
       return;
     }
     setState(() => _sendingToPlaylist = false);
@@ -1125,7 +1136,7 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
       builder: (ctx) => AlertDialog(
         title: const Text('Delete tagged sentence?'),
         content: const Text(
-          'The sentence row, its tags, and any mask text will be removed. '
+          'The sentence row, its tags, and any replacement text will be removed. '
           'The book or webpage text itself is untouched.',
         ),
         actions: [
@@ -1247,7 +1258,7 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
               Row(
                 children: [
                   Expanded(
-                    child: Text('Mask / replacement (optional)',
+                    child: Text('Replacement (optional)',
                         style: theme.textTheme.titleSmall),
                   ),
                   _SpeechLocalePicker(
@@ -1268,7 +1279,7 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
                 // not replace them with a stored one.
                 onChanged: (_) => _maskIsStored = false,
                 decoration: InputDecoration(
-                  hintText: 'Shown in place of the sentence when "Show masks" is on',
+                  hintText: 'Shown in place of the sentence when "Show replacements" is on',
                   border: const OutlineInputBorder(),
                   isDense: true,
                   suffixIcon: IconButton(
@@ -1276,7 +1287,7 @@ class _TagCaptureSheetState extends State<_TagCaptureSheet> {
                       _isListening ? Icons.mic : Icons.mic_none,
                       color: _isListening ? theme.colorScheme.error : null,
                     ),
-                    tooltip: _isListening ? 'Stop dictation' : 'Dictate mask',
+                    tooltip: _isListening ? 'Stop dictation' : 'Dictate replacement',
                     onPressed: _toggleMaskMic,
                   ),
                 ),

@@ -20,7 +20,7 @@ When `SpeechBridge` is absent the 🎤 buttons are **not rendered at all** — n
 
 **Current state:** dialog1 registers `GitHubProxy`, `TtsBridge`, `MediaState`, `AudioBridge`, `TranslateRequest`, `LinkLongPress`, `PlaylistBridge`, `NotifBridge` and `SnippetLogChannel` (`lib/main.dart` ~6849). `SpeechBridge` is not among them, so the buttons are hidden. The webapp side is complete and needs no further change.
 
-The app already depends on `speech_to_text: ^7.0.0` and drives it in two other places (`lib/main.dart` voice input, `lib/tag_capture.dart` mask-text capture), so this is a wrapper over machinery that exists — not a new capability.
+The app already depends on `speech_to_text: ^7.0.0` and drives it in two other places (`lib/main.dart` voice input, `lib/tag_capture.dart` replacement-text capture), so this is a wrapper over machinery that exists — not a new capability.
 
 ---
 

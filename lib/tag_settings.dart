@@ -4,6 +4,7 @@ import 'db.dart';
 import 'profile_manager.dart';
 import 'profile_service.dart';
 import 'tag_filter.dart';
+import 'tag_media.dart';
 import 'text_transform.dart';
 
 /// Snapshot of every sentence-tagging toggle Dart owns. Passed into the
@@ -29,6 +30,8 @@ class TagSettingsValues {
   /// don't wire the JS entry point in.
   final bool showMaskImages;
   final bool showMaskImagesOption;
+  /// Where the pictures and links sit: instead of the sentence, or after it.
+  final TagMediaMode mediaMode;
   /// Whether the playlist capture chip is currently visible in the
   /// EPUB reader. Independent of `captureChipVisible` (which controls
   /// the tag capture chip) — both can be enabled at once.
@@ -46,6 +49,7 @@ class TagSettingsValues {
     this.transformsEnabled = true,
     this.showMaskImages = false,
     this.showMaskImagesOption = false,
+    this.mediaMode = TagMediaMode.replace,
     this.playlistChipVisible = false,
     this.showPlaylistSection = false,
   });
@@ -60,6 +64,7 @@ class TagSettingsCallbacks {
   final VoidCallback onOpenBrowser;
   final void Function(bool)? onSetTransformsEnabled;
   final void Function(bool)? onSetShowMaskImages;
+  final void Function(TagMediaMode)? onSetMediaMode;
   final void Function(bool)? onSetPlaylistChipVisible;
   final VoidCallback? onOpenPlaylistScreen;
   /// EPUB-only. Opens the export flow for the currently-open book.
@@ -75,6 +80,7 @@ class TagSettingsCallbacks {
     required this.onOpenBrowser,
     this.onSetTransformsEnabled,
     this.onSetShowMaskImages,
+    this.onSetMediaMode,
     this.onSetPlaylistChipVisible,
     this.onOpenPlaylistScreen,
     this.onExportBook,
@@ -84,7 +90,7 @@ class TagSettingsCallbacks {
 
 /// Show the consolidated tag-feature settings sheet. The sheet is the
 /// single entry point for the feature — `Capture chip` visibility,
-/// `Show masks`, `Filter by tag`, `Sentence detection scope`, and
+/// `Show replacements`, `Filter by tag`, `Sentence detection scope`, and
 /// `Browse tagged sentences` all live here.
 Future<void> showTagSettingsSheet({
   required BuildContext context,
@@ -120,6 +126,7 @@ class _TagSettingsSheetState extends State<_TagSettingsSheet> {
   late String _scope;
   late bool _transformsEnabled;
   late bool _showMaskImages;
+  late TagMediaMode _mediaMode;
   late bool _playlistChipVisible;
 
   @override
@@ -131,6 +138,7 @@ class _TagSettingsSheetState extends State<_TagSettingsSheet> {
     _scope = widget.initial.segmentationScope;
     _transformsEnabled = widget.initial.transformsEnabled;
     _showMaskImages = widget.initial.showMaskImages;
+    _mediaMode = widget.initial.mediaMode;
     _playlistChipVisible = widget.initial.playlistChipVisible;
   }
 
@@ -195,10 +203,10 @@ class _TagSettingsSheetState extends State<_TagSettingsSheet> {
               ),
               SwitchListTile(
                 secondary: Icon(_masksVisible ? Icons.visibility_off : Icons.visibility),
-                title: const Text('Show tag masks'),
+                title: const Text('Show replacements'),
                 subtitle: const Text(
-                  'Render the mask in place of tagged sentences. '
-                  'Long-press a masked sentence to edit it.',
+                  'Show the replacement in place of tagged sentences. '
+                  'Long-press a replacement to edit it.',
                 ),
                 value: _masksVisible,
                 onChanged: (v) {
@@ -209,17 +217,39 @@ class _TagSettingsSheetState extends State<_TagSettingsSheet> {
               if (widget.initial.showMaskImagesOption)
                 SwitchListTile(
                   secondary: const Icon(Icons.image_outlined),
-                  title: const Text('Show maskover pictures'),
+                  title: const Text('Show pictures and links'),
                   subtitle: const Text(
-                    'When a tagged sentence has an image attached, render '
-                    'the image in place of its mask text (only while masks '
-                    'are shown).',
+                    'Shows the pictures and links attached to tagged sentences. '
+                    'A picture can take the place of its sentence; links always '
+                    'come after it.',
                   ),
                   value: _showMaskImages,
                   onChanged: (v) {
                     setState(() => _showMaskImages = v);
                     widget.callbacks.onSetShowMaskImages?.call(v);
                   },
+                ),
+              if (widget.initial.showMaskImagesOption && _showMaskImages)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: SegmentedButton<TagMediaMode>(
+                    segments: const [
+                      ButtonSegment(
+                        value: TagMediaMode.replace,
+                        label: Text('Instead of the sentence'),
+                      ),
+                      ButtonSegment(
+                        value: TagMediaMode.add,
+                        label: Text('After the sentence'),
+                      ),
+                    ],
+                    selected: {_mediaMode},
+                    showSelectedIcon: false,
+                    onSelectionChanged: (s) {
+                      setState(() => _mediaMode = s.first);
+                      widget.callbacks.onSetMediaMode?.call(s.first);
+                    },
+                  ),
                 ),
               if (widget.callbacks.onSetTransformsEnabled != null)
                 SwitchListTile(

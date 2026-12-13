@@ -5022,7 +5022,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
                           leading: const Icon(Icons.label_outline),
                           title: const Text('Tag sentences…'),
                           subtitle: const Text(
-                            'Capture chip, masks, filter, segmentation scope, '
+                            'Capture chip, replacements, filter, segmentation scope, '
                             'and the global browser — all in one place.',
                           ),
                           trailing: const Icon(Icons.chevron_right),
