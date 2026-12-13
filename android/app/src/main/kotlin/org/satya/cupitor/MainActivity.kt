@@ -217,6 +217,7 @@ class MainActivity : FlutterActivity() {
                             })
                     },
                     onCapture = { browserChannel.invokeMethod("filmotCapture", it) },
+                    onClosed = { browserChannel.invokeMethod("browserClosed", null) },
                 ).also { cupitorBrowser = it }
                 result.success(browser.open(call.arguments as? String))
             }

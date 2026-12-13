@@ -96,6 +96,7 @@ import 'text_transform.dart';
 import 'language_catalog.dart';
 import 'browser_tab.dart';
 import 'browser_tabs.dart';
+import 'google_signin_handoff.dart';
 import 'media_owner.dart';
 import 'tab_chip.dart';
 import 'tab_media.dart';
@@ -634,6 +635,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
   // Keyed by dialog id so multiple filmot dialogs don't clobber each other.
   final Map<String, Set<String>> _filmotChannelsSeen = {};
   final _filmotScripts = FilmotScripts();
+  final _googleHandoff = GoogleSignInHandoff();
   final _pendingFilmotCaptures = <String>{};
   int _nextFilmotCaptureId = 0;
   // Per-dialog2 ScaffoldMessenger keys. Dialog2 routes are near-fullscreen
@@ -868,6 +870,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         if (call.method == 'filmotCapture' && payload is String) {
           _receiveBrowserFilmotCapture(payload);
         }
+        if (call.method == 'browserClosed') _reloadAfterGoogleSignIn();
       });
     }
     HardwareKeyboard.instance.addHandler(_onFindPageKey);
@@ -1114,6 +1117,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
               if (rewritten != null) {
                 c.loadRequest(Uri.parse(rewritten));
                 return NavigationDecision.prevent;
+              }
+              if (Platform.isAndroid && _googleHandoff.shouldAsk(c, request.url)) {
+                return _askGoogleSignIn(c);
               }
               final url = request.url;
               // Book link clicked anywhere in the main WebView: download
@@ -5992,6 +5998,9 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
             dialog2Controller.loadRequest(Uri.parse(rewritten));
             return NavigationDecision.prevent;
           }
+          if (Platform.isAndroid && _googleHandoff.shouldAsk(dialog2Controller, request.url)) {
+            return _askGoogleSignIn(dialog2Controller);
+          }
           return NavigationDecision.navigate;
         },
         onPageStarted: (startedUrl) {
@@ -6135,6 +6144,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
         // the renderer process busy and freezes the main WebView. Navigating to
         // about:blank discards the document and stops everything in one shot.
         _shutdownDialogWebView(controller);
+        _googleHandoff.forget(controller);
         errorNotifier.dispose();
         _dialog2Controllers.remove(dialogId);
         _dialog2ErrorNotifiers.remove(dialogId);
@@ -6469,7 +6479,10 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
 
   void _closeMinimizedDialog2(String dialogId) {
     final controller = _dialog2Controllers[dialogId];
-    if (controller != null) _shutdownDialogWebView(controller);
+    if (controller != null) {
+      _shutdownDialogWebView(controller);
+      _googleHandoff.forget(controller);
+    }
     _dialog2ErrorNotifiers[dialogId]?.dispose();
     _dialog2Controllers.remove(dialogId);
     _dialog2ErrorNotifiers.remove(dialogId);
@@ -6696,6 +6709,64 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     if (mounted) {
       _showCaptureError('Could not open Cupitor Browser', 'Try again from Tools.');
     }
+  }
+
+  /// A page is about to open Google's sign-in. Google's own sign-in often
+  /// fails inside a plain WebView, while Cupitor Browser shares its logins
+  /// with every page here, so the user may sign in there instead.
+  Future<NavigationDecision> _askGoogleSignIn(WebViewController view) async {
+    if (_googleHandoff.asking || !mounted) return NavigationDecision.prevent;
+    _googleHandoff.asking = true;
+    try {
+      final siteUrl = await view.currentUrl();
+      if (!mounted) return NavigationDecision.prevent;
+      // Google's own sites sign in where they are: no question.
+      final siteHost = Uri.tryParse(siteUrl ?? '')?.host.toLowerCase() ?? '';
+      if (isGoogleAccountHost(siteHost)) return NavigationDecision.navigate;
+      final openBrowser = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Sign in with Google in Cupitor Browser?'),
+          content: const Text(
+              'Google sign-in often fails inside this page. Cupitor Browser shares its logins with this page: sign in there, then come back.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Continue here'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Open Cupitor Browser'),
+            ),
+          ],
+        ),
+      );
+      if (openBrowser == null) return NavigationDecision.prevent;
+      if (!openBrowser) {
+        _googleHandoff.continueHere(view, siteUrl);
+        return NavigationDecision.navigate;
+      }
+      _googleHandoff.sentAway(view);
+      var opened = false;
+      try {
+        opened = await _androidBrowserChannel.invokeMethod<bool>('openBrowser', siteUrl) == true;
+      } catch (_) {}
+      if (!opened) {
+        _googleHandoff.takePending();
+        if (mounted) _showCaptureError('Could not open Cupitor Browser', 'Try again from Tools.');
+      }
+      return NavigationDecision.prevent;
+    } finally {
+      _googleHandoff.asking = false;
+    }
+  }
+
+  /// Cupitor Browser was closed: the page that sent the user there reloads
+  /// to pick up the login.
+  void _reloadAfterGoogleSignIn() {
+    final view = _googleHandoff.takePending();
+    if (view is! WebViewController || !mounted) return;
+    unawaited(view.reload().catchError((_) {}));
   }
 
   void _receiveBrowserFilmotCapture(String json) {
@@ -12645,6 +12716,7 @@ class WebViewExampleState extends State<WebViewExample> with WidgetsBindingObser
     if (page != null && identical(_lookupHoldController, page)) {
       _lookupHoldController = null;
     }
+    if (page != null) _googleHandoff.forget(page);
     // Callbacks still in flight from the page now act on nothing.
     tab.controller = null;
     // Its media stops with its page, and the keys fall back.

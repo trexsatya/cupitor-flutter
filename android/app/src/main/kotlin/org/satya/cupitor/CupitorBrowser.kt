@@ -33,6 +33,7 @@ internal class CupitorBrowser(
     private val activity: Activity,
     private val loadCaptureScript: ((String?) -> Unit) -> Unit,
     private val onCapture: (String) -> Unit,
+    private val onClosed: () -> Unit = {},
 ) {
     private class Tab(val view: WebView) {
         var committedUrl: String? = null
@@ -94,6 +95,7 @@ internal class CupitorBrowser(
         }
         dialog.setContentView(root)
         dialog.setCanceledOnTouchOutside(false)
+        dialog.setOnDismissListener { onClosed() }
         @Suppress("DEPRECATION")
         dialog.window?.setSoftInputMode(
             WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
@@ -131,6 +133,7 @@ internal class CupitorBrowser(
     }
 
     fun destroy() {
+        dialog.setOnDismissListener(null)
         dialog.dismiss()
         content.removeAllViews()
         tabs.forEach { it.view.destroy() }
@@ -345,6 +348,7 @@ internal class CupitorBrowser(
         pause()
         capturing = null
         dialog.hide()
+        onClosed()
     }
 
     private fun toast(message: String) = Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
